@@ -10,8 +10,6 @@
 
 type Hwnd = isize;
 
-use std::sync::atomic::AtomicBool;
-
 /// 托盘自己的隐藏窗口用另一个名字，避免按标题查找主窗口时误命中托盘窗口
 const TRAY_WINDOW_NAME: &str = "WebDavMountTray";
 
@@ -33,6 +31,11 @@ pub fn about_requested() -> bool {
 /// 先置退出标记，主窗口收到 WM_CLOSE 才会真的关闭而不是收进托盘，
 /// 走的是正常流程，能卸载挂载、保存配置。
 pub fn request_quit() {
+    // 还有上传在跑就先问一句：退出会掐断传输，整份文件得从头传
+    let running = crate::upload::active_count();
+    if running > 0 && !confirm_quit_with_uploads(running) {
+        return;
+    }
     QUIT_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
     let main = main_window();
     if main != 0 {
@@ -59,6 +62,33 @@ const WM_RBUTTONUP: u32 = 0x0205;
 const WM_DESTROY: u32 = 0x0002;
 const WM_CLOSE: u32 = 0x0010;
 
+/// 有上传在跑时的退出确认：返回 true 表示用户确认要退。
+///
+/// 用系统 MessageBox 而不是 egui 弹窗：这个函数是在托盘线程里被菜单点击调起来的，
+/// 走 egui 得跨线程要一帧重绘再等结果，为一个「是/否」不值得。
+fn confirm_quit_with_uploads(count: usize) -> bool {
+    const MB_YESNO: u32 = 0x0000_0004;
+    const MB_ICONWARNING: u32 = 0x0000_0030;
+    const MB_DEFBUTTON2: u32 = 0x0000_0100;
+    const MB_SETFOREGROUND: u32 = 0x0001_0000;
+    const IDYES: i32 = 6;
+    let text = wide(&format!(
+        "还有 {} 个文件正在上传，现在退出会中断这些上传，下次要整份重传。\n\n确定要退出吗？",
+        count
+    ));
+    let title = wide("退出 WebDAV挂载盘");
+    // 默认按钮放在「否」上，避免手快回车就把上传掐了
+    let answer = unsafe {
+        MessageBoxW(
+            main_window(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND,
+        )
+    };
+    answer == IDYES
+}
+
 const NIF_MESSAGE: u32 = 0x0001;
 const NIF_ICON: u32 = 0x0002;
 const NIF_TIP: u32 = 0x0004;
@@ -84,7 +114,6 @@ const TPM_RETURNCMD: u32 = 0x0100;
 const TPM_NONOTIFY: u32 = 0x0080;
 /// 菜单底边对齐指定 y 坐标，配合工作区底边保证菜单紧贴任务栏上沿
 const TPM_BOTTOMALIGN: u32 = 0x0020;
-const TPM_TOPALIGN: u32 = 0x0000;
 
 const SW_HIDE: i32 = 0;
 const SW_SHOW: i32 = 5;
@@ -210,9 +239,6 @@ struct MonitorInfo {
 
 /// MONITOR_DEFAULTTONEAREST
 const MONITOR_DEFAULTTONEAREST: u32 = 2;
-/// GWL_STYLE
-const GWL_STYLE: i32 = -16;
-const WS_VISIBLE: i32 = 0x1000_0000u32 as i32;
 
 #[repr(C)]
 struct DrawItemStruct {
@@ -250,7 +276,11 @@ extern "system" {
     fn DispatchMessageW(msg: *const Msg) -> isize;
     fn PostQuitMessage(code: i32);
     fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> i32;
+    fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, flags: u32) -> i32;
     fn LoadIconW(instance: isize, name: *const u16) -> isize;
+    fn LoadImageW(instance: isize, name: *const u16, kind: u32, cx: i32, cy: i32, load: u32)
+        -> isize;
+    fn GetSystemMetrics(index: i32) -> i32;
     fn GetIconInfo(icon: isize, info: *mut IconInfo) -> i32;
     fn CreateIconIndirect(info: *const IconInfo) -> isize;
     fn IsWindowVisible(hwnd: Hwnd) -> i32;
@@ -264,7 +294,6 @@ extern "system" {
     fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
     fn GetWindowTextLengthW(hwnd: Hwnd) -> i32;
     fn GetWindowTextW(hwnd: Hwnd, buf: *mut u16, max: i32) -> i32;
-    fn GetWindowLongW(hwnd: Hwnd, index: i32) -> i32;
     fn InvalidateRect(hwnd: Hwnd, rect: *const Rect, erase: i32) -> i32;
     fn MonitorFromPoint(pt: Point, flags: u32) -> isize;
     fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> i32;
@@ -282,7 +311,6 @@ extern "system" {
     fn DestroyMenu(menu: isize) -> i32;
     fn GetCursorPos(pt: *mut Point) -> i32;
     fn RegisterWindowMessageW(name: *const u16) -> u32;
-    fn MessageBoxW(hwnd: Hwnd, text: *const u16, caption: *const u16, flags: u32) -> i32;
     fn SetBkMode(hdc: isize, mode: i32) -> i32;
     fn FillRect(hdc: isize, rect: *const Rect, brush: isize) -> i32;
     fn DrawTextW(hdc: isize, text: *const u16, len: i32, rect: *mut Rect, format: u32) -> i32;
@@ -314,9 +342,7 @@ extern "system" {
     fn DeleteObject(obj: isize) -> i32;
     fn CreateCompatibleDC(hdc: isize) -> isize;
     fn DeleteDC(hdc: isize) -> i32;
-    fn Ellipse(hdc: isize, left: i32, top: i32, right: i32, bottom: i32) -> i32;
     fn GetObjectW(handle: isize, size: i32, out: *mut core::ffi::c_void) -> i32;
-    fn CreateBitmap(width: i32, height: i32, planes: u32, bpp: u32, bits: *const core::ffi::c_void) -> isize;
     fn GetDIBits(
         hdc: isize,
         bitmap: isize,
@@ -491,9 +517,33 @@ unsafe fn make_dot_icon(base: isize) -> isize {
     icon
 }
 
+/// 加载嵌入的托盘图标（app.rc 里 `1 ICON "app.ico"`）。
+///
+/// 这里必须传 MAKEINTRESOURCEW(1)，也就是指针值 1。用 `ptr::dangling::<u16>()`
+/// 会得到 2（u16 的对齐值），程序会去找资源 ID 2，取不到就返回 0，托盘图标直接空白。
+/// 优先用 LoadImageW 按小图标实际尺寸取，4K / 高 DPI 下不会糊。
+unsafe fn load_app_icon(instance: isize) -> isize {
+    const SM_CXSMICON: i32 = 49;
+    const IMAGE_ICON: u32 = 1;
+    #[allow(clippy::manual_dangling_ptr)] // MAKEINTRESOURCEW(1)：Win32 拿整数当指针用，这里的"悬垂"是有意的
+    let res = 1usize as *const u16;
+    let cx = GetSystemMetrics(SM_CXSMICON);
+    if cx > 0 {
+        let h = LoadImageW(instance, res, IMAGE_ICON, cx, cx, 0);
+        if h != 0 {
+            return h;
+        }
+    }
+    // LoadImageW 失败（少见）就退回传统 LoadIconW，它给的是系统大图标尺寸
+    LoadIconW(instance, res)
+}
+
 /// 当前状态对应的托盘图标：正常蓝云；失败时蓝云角上带红点
 unsafe fn icon_for_state(instance: isize) -> isize {
-    let base = LoadIconW(instance, 1 as *const u16);
+    let base = load_app_icon(instance);
+    if base == 0 {
+        return 0;
+    }
     if failure_brief().is_none() {
         return base;
     }
@@ -585,7 +635,7 @@ extern "system" fn enum_own_window(hwnd: Hwnd, param: isize) -> i32 {
     unsafe {
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid != GetCurrentProcessId() as u32 {
+        if pid != GetCurrentProcessId() {
             return 1;
         }
         let len = GetWindowTextLengthW(hwnd);
@@ -602,7 +652,7 @@ extern "system" fn enum_own_window(hwnd: Hwnd, param: isize) -> i32 {
             return 1;
         }
         *(param as *mut Hwnd) = hwnd;
-        return 0; // 找到就停
+        0// 找到就停
     }
 }
 
@@ -610,12 +660,6 @@ unsafe fn find_own_window() -> Hwnd {
     let mut out: Hwnd = 0;
     EnumWindows(Some(enum_own_window), &mut out as *mut Hwnd as isize);
     out
-}
-
-/// 主窗口此刻是否真的显示在桌面上（看门狗用它排除「收在托盘里不重绘」的情况）
-pub fn main_window_visible() -> bool {
-    let hwnd = main_window();
-    hwnd != 0 && unsafe { IsWindowVisible(hwnd) != 0 }
 }
 
 /// 隐藏主窗口。egui 的 Visible(false) 在部分情况下不生效，
@@ -739,7 +783,7 @@ fn on_draw_item(lparam: isize) -> isize {
         // 不再用系统的 COLOR_MENUHILIGHT，那样跟界面其它蓝色对不上
         let selected = di.item_state & ODS_SELECTED != 0;
         let brush = if selected {
-            CreateSolidBrush(0x00F6_6C_2B)
+            CreateSolidBrush(0x00F6_6C2B)
         } else {
             // COLOR_MENU=4
             GetSysColorBrush(4)

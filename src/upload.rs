@@ -17,6 +17,8 @@ pub enum Status {
 
 #[derive(Clone, Debug)]
 pub struct TaskView {
+    /// 任务自增编号：同一个文件重复上传时用来区分是第几次，界面上暂时没展示
+    #[allow(dead_code)]
     pub id: u64,
     pub name: String,
     pub mount: String,
@@ -26,6 +28,8 @@ pub struct TaskView {
     pub eta_secs: Option<u64>,
     pub status: Status,
     pub error: String,
+    /// 任务已运行时长：可以拿来做「已用时 3 分」或清理长时间没进展的僵尸任务
+    #[allow(dead_code)]
     pub age: Duration,
 }
 
@@ -191,7 +195,8 @@ pub fn global() -> &'static UploadManager {
     MANAGER.get_or_init(UploadManager::new)
 }
 
-/// GUI 显示的进度窗口计数：只在有活跃任务时给界面用的
+/// 当前正在跑的上传数量。退出时靠它决定要不要弹「还有 N 个文件在上传」的确认框；
+/// 界面本身是按 snapshot() 逐条画卡片，不用这个计数。
 pub fn active_count() -> usize {
     global()
         .snapshot()

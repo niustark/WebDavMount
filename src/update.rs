@@ -43,10 +43,13 @@ pub fn is_newer(remote: &str, local: &str) -> bool {
     false
 }
 
-pub fn check(manifest_url: &str, page_url: &str) -> Result<Option<UpdateInfo>, String> {    let manifest_url = manifest_url.trim();
+pub fn check(manifest_url: &str, page_url: &str) -> Result<Option<UpdateInfo>, String> {
+    let manifest_url = manifest_url.trim();
     if manifest_url.is_empty() {
         return Err("尚未配置更新源（settings.json → update_manifest_url）".to_string());
     }
+    // 不挂任何代理：清单地址本身就是国内能直连的镜像，
+    // 用户没开代理软件也该查得到新版本
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(12))
@@ -61,8 +64,8 @@ pub fn check(manifest_url: &str, page_url: &str) -> Result<Option<UpdateInfo>, S
         .map_err(|e| format!("检查更新失败: {}", e))?
         .text()
         .map_err(|e| format!("读取清单失败: {}", e))?;
-    let value: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("清单不是合法 JSON: {}", e))?;
+    let value: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("清单不是合法 JSON: {}", e))?;
     let version = value
         .get("version")
         .and_then(|v| v.as_str())
@@ -94,9 +97,8 @@ pub fn check(manifest_url: &str, page_url: &str) -> Result<Option<UpdateInfo>, S
     }
 }
 
-/// raw.githubusercontent.com 在国内经常连不通，用它当备用镜像
-pub const MANIFEST_MIRROR: &str =
-    "https://testingcf.jsdelivr.net/gh/niustark/webdavmount@main/version.json";
+/// 主源连不上时的备用镜像：gh-proxy 转发 GitHub raw，国内直连可用
+pub const MANIFEST_MIRROR: &str = "https://gh-proxy.com/https://raw.githubusercontent.com/niustark/webdavmount/main/version.json";
 
 /// 按顺序试候选清单地址：前一个连不上/解析失败就换下一个，全失败才报错
 pub fn check_any(candidates: &[&str], page_url: &str) -> Result<Option<UpdateInfo>, String> {

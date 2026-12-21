@@ -15,7 +15,7 @@ use config::{
     MountInstance,
 };
 use dav::{AuthMode, DavClient};
-use fs::{start_instance, stop_instance, Mounted};
+use fs::{clear_caches, start_instance, stop_instance, Mounted};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -232,7 +232,7 @@ const SWITCH_BLUE: egui::Color32 = UI_BLUE;
 fn combo_selection_style(ui: &mut egui::Ui) {
     let v = ui.visuals_mut();
     v.selection.bg_fill = UI_BLUE;
-    v.selection.stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+    v.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
 }
 
 /// 这套配色对应的 Visuals
@@ -243,12 +243,12 @@ fn theme_visuals() -> egui::Visuals {
     v.window_fill = UI_CARD;
     v.extreme_bg_color = UI_CARD; // 输入框、下拉的内部底色
     v.faint_bg_color = egui::Color32::from_rgb(0xFA, 0xFB, 0xFC);
-    v.window_stroke = egui::Stroke::new(1.0, UI_BORDER);
+    v.window_stroke = egui::Stroke::new(1.0_f32, UI_BORDER);
     v.window_rounding = egui::Rounding::same(10.0);
     v.menu_rounding = egui::Rounding::same(8.0);
     // 选中文本用半透明蓝；勾选框也用它填色，所以饱和度给足一点
     v.selection.bg_fill = egui::Color32::from_rgba_unmultiplied(0x2B, 0x6C, 0xF6, 0xB4);
-    v.selection.stroke = egui::Stroke::new(1.0, UI_BLUE);
+    v.selection.stroke = egui::Stroke::new(1.0_f32, UI_BLUE);
     v.hyperlink_color = UI_BLUE;
 
     // 普通按钮：不填底色，只有一圈 1px 描边，悬停才转浅灰，按下再深一档。
@@ -261,9 +261,9 @@ fn theme_visuals() -> egui::Visuals {
      egui::style::WidgetVisuals {
         bg_fill: bg,
         weak_bg_fill: weak,
-        bg_stroke: egui::Stroke::new(1.0, border),
+        bg_stroke: egui::Stroke::new(1.0_f32, border),
         rounding: egui::Rounding::same(6.0),
-        fg_stroke: egui::Stroke::new(1.0, fg),
+        fg_stroke: egui::Stroke::new(1.0_f32, fg),
         // 默认 1.0 会让按钮悬停时撑大一圈，看着抖，这里关掉
         expansion: 0.0,
     };
@@ -350,7 +350,7 @@ impl egui::Widget for SolidButton {
 fn card_frame() -> egui::Frame {
     egui::Frame::none()
         .fill(UI_CARD)
-        .stroke(egui::Stroke::new(1.0, UI_BORDER))
+        .stroke(egui::Stroke::new(1.0_f32, UI_BORDER))
         .rounding(egui::Rounding::same(8.0))
         .inner_margin(egui::Margin::symmetric(12.0, 10.0))
         // 一层很淡的投影，让白卡片从浅灰底上浮起来
@@ -438,14 +438,14 @@ fn hamburger_texture(ctx: &egui::Context) -> egui::TextureHandle {
 /// 失败提示统一用这个红色
 const RED: egui::Color32 = egui::Color32::from_rgb(220, 38, 38);
 
-/// 更新检查的四种状态，检查在工作线程里跑，结果回写到这里
+/// 更新检查的状态，检查在工作线程里跑，结果回写到这里。
+/// 刻意没有「失败」态：查不到就当没这回事，界面上一律不提示。
 #[derive(Clone, Debug)]
 enum UpdateState {
     Idle,
     Checking,
     UpToDate,
     Available(update::UpdateInfo),
-    Failed(String),
 }
 
 struct App {
@@ -487,8 +487,6 @@ struct App {
     update_shared: Arc<Mutex<UpdateState>>,
     /// 是否已经做过启动时的那次自动检查
     auto_checked: bool,
-    /// 更新窗口是否打开
-    show_update: bool,
     /// 关于窗口是否打开（托盘右键「关于」唤出）
     show_about: bool,
     /// GitHub 猫标纹理，首次打开关于窗口时创建
@@ -523,7 +521,6 @@ impl App {
             started_at: Instant::now(),
             update_shared: Arc::new(Mutex::new(UpdateState::Idle)),
             auto_checked: false,
-            show_update: false,
             show_about: false,
             github_icon: None,
             keepalive: HashMap::new(),
@@ -661,7 +658,7 @@ impl App {
         let screen_ok = screen.width() > 200.0 && screen.height() > 150.0;
         // DPI 变化（把窗口拖到另一块缩放不同的显示器）会改主窗口的逻辑尺寸，
         // 这时之前钉的位置就偏了，需要按新尺寸重新居中
-        let screen_moved = self.editor_screen.map_or(false, |s| s != screen.size());
+        let screen_moved = self.editor_screen.is_some_and(|s| s != screen.size());
         if screen_moved && screen_ok {
             self.editor_pos = None;
         }
@@ -972,12 +969,31 @@ impl App {
                 self.editor_error = Some(("该盘符已被其他挂载占用".to_string(), Instant::now()));
                 self.editing = Some(item);
             } else {
+                // 服务器地址 / 账号 / 认证方式变了，就等于换了个账号：
+                // 旧缓存里装的是别人的目录和文件，留着只会让人看到错的内容
+                let account_changed = self
+                    .instances
+                    .iter()
+                    .find(|x| x.id == item.id)
+                    .map(|old| {
+                        old.webdav_url != item.webdav_url
+                            || old.user != item.user
+                            || old.auth != item.auth
+                    })
+                    .unwrap_or(false);
+                // 列表里可能整条被替换，缓存路径这几个值先留一份
+                let cache_dir = item.cache_dir.clone();
+                let item_id = item.id.clone();
+                let item_name = item.name.clone();
                 if self.new_item {
                     self.instances.insert(0, item);
-                } else if let Some(pos) = self.instances.iter().position(|x| x.id == item.id) {
+                } else if let Some(pos) = self.instances.iter().position(|x| x.id == item_id) {
                     self.instances[pos] = item;
                 }
                 save_config(&self.instances);
+                if account_changed {
+                    clear_caches(&cache_dir, &item_id, &item_name);
+                }
                 self.editor_error = None;
                 self.show_editor = false;
             }
@@ -1041,7 +1057,7 @@ impl eframe::App for App {
             if right_clicked {
                 let inside = ctx
                     .input(|i| i.pointer.interact_pos())
-                    .map_or(false, |p| ctx.screen_rect().contains(p));
+                    .is_some_and(|p| ctx.screen_rect().contains(p));
                 if inside {
                     tray::log("主窗口点右键，直接退出");
                     tray::request_quit();
@@ -1068,6 +1084,11 @@ impl eframe::App for App {
                     // 主源连不上时自动换镜像，避免国内网络下永远查不到新版本
                     let candidates = [manifest.as_str(), update::MANIFEST_MIRROR];
                     let result = update::check_any(&candidates, &page);
+                    // 失败只写日志，界面上不弹任何提示：没网/镜像抽风都很正常，
+                    // 挂在那里一条黄条只会让人以为程序坏了
+                    if let Err(e) = &result {
+                        tray::log(&format!("检查更新失败（已忽略）: {e}"));
+                    }
                     if let Ok(mut state) = shared.lock() {
                         *state = match result {
                             Ok(Some(info)) => UpdateState::Available(info),
@@ -1137,7 +1158,7 @@ impl eframe::App for App {
                         let menu_rect = area.response.rect;
                         let ctx = ui.ctx().clone();
                         let clicked_out = ctx.input(|i| i.pointer.any_click())
-                            && ctx.input(|i| i.pointer.interact_pos()).map_or(false, |p| {
+                            && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| {
                                 !menu_rect.contains(p) && !resp.rect.contains(p)
                             });
                         if clicked_out || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -1196,7 +1217,7 @@ impl eframe::App for App {
                 );
                 egui::Frame::none()
                     .fill(egui::Color32::from_rgb(0xFF, 0xF4, 0xF4))
-                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(0xF3, 0xC9, 0xC9)))
+                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(0xF3, 0xC9, 0xC9)))
                     .rounding(6.0)
                     .inner_margin(egui::Margin::symmetric(10.0, 7.0))
                     .show(ui, |ui| {
@@ -1222,6 +1243,7 @@ impl eframe::App for App {
                     });
                 ui.add_space(6.0);
             }
+
 
             // 上传任务区：有上传才出现，显示进度条 / 速度 / 剩余时间
             let uploads = crate::upload::global().snapshot();
@@ -1259,7 +1281,7 @@ impl eframe::App for App {
                     };
                     egui::Frame::none()
                         .fill(egui::Color32::from_rgb(0xF8, 0xFA, 0xFC))
-                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(0xE2, 0xE8, 0xF0)))
+                        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(0xE2, 0xE8, 0xF0)))
                         .rounding(6.0)
                         .inner_margin(egui::Margin::symmetric(10.0, 6.0))
                         .show(ui, |ui| {
@@ -1359,8 +1381,17 @@ impl eframe::App for App {
                         } else if ui.add_sized(sz, egui::Button::new("挂载")).clicked() {
                             actions.push((inst.id.clone(), "mount"));
                         }
+                        // 编辑放前面，清缓存压到删除旁边：编辑是高频操作，
+                        // 清缓存属于偶尔修一次目录显示
                         if ui.add_sized(sz, egui::Button::new("编辑")).clicked() {
                             actions.push((inst.id.clone(), "edit"));
+                        }
+                        if ui
+                            .add_sized(sz, egui::Button::new("清缓存"))
+                            .on_hover_text("清空这个挂载的目录列表与文件缓存，重新进入目录时会重新拉取")
+                            .clicked()
+                        {
+                            actions.push((inst.id.clone(), "clear_cache"));
                         }
                         if ui.add(SolidButton::danger("删除", sz)).clicked() {
                             actions.push((inst.id.clone(), "delete"));
@@ -1380,6 +1411,16 @@ impl eframe::App for App {
                     }
                 }
                 "unmount" => self.unmount(&id),
+                "clear_cache" => {
+                    if let Some(inst) = self.instance(&id).cloned() {
+                        clear_caches(&inst.cache_dir, &id, &inst.name);
+                        tray::notify(
+                            "缓存已清空",
+                            &format!("「{}」的目录列表与文件缓存已清空", inst.name),
+                            false,
+                        );
+                    }
+                }
                 "open" => {
                     if let Some(mounted) = self.running.get(&id) {
                         let _ = std::process::Command::new("explorer.exe")
@@ -1398,6 +1439,8 @@ impl eframe::App for App {
                 "delete" => {
                     self.unmount(&id);
                     self.instances.retain(|x| x.id != id);
+                    // 配置删掉了，DPAPI 里的密码也要跟着删，别留下解密得出来的残渣
+                    cred::remove(&id);
                     save_config(&self.instances);
                 }
                 "new" => {

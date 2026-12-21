@@ -99,6 +99,13 @@ impl MetaStore {
         let _ = std::fs::remove_file(file);
     }
 
+    /// 丢掉某次挂载的全部目录列表缓存：换账号、强制刷新时必须调。
+    /// 不清的话，新账号会看到旧账号留下的目录内容，比没有缓存还糟。
+    pub fn clear_mount(&self, mount: &str) {
+        let dir = self.root.join(format!("{:016x}", fnv(mount)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// 存一份列表。注意：内容没变也要写——
     /// `saved` 表示「这份列表是什么时候拿到的」，不刷新它的话，
     /// 一条空记录会永远算过期，list_dir 每 10 秒又去重拉一次，白耗流量。

@@ -1,9 +1,18 @@
 [package]
 name = "WebDavMount"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 license-file = "LICENSE"
 build = "build.rs"
+autobins = false
+
+[[bin]]
+name = "WebDavMount"
+path = "src/main.rs"
+
+[[bin]]
+name = "WebDavMountSetup"
+path = "src/bin/setup.rs"
 
 [dependencies]
 eframe = "0.29"
@@ -26,3 +35,4 @@ winfsp-sys = { path = "vendor/winfsp-sys" }
 opt-level = 2
 lto = true
 strip = true
+codegen-units = 1

@@ -65,7 +65,7 @@ impl BlockCache {
             return;
         }
         // 偶尔做一次容量检查，避免每块都扫目录
-        if idx % 64 == 0 {
+        if idx.is_multiple_of(64) {
             self.enforce();
         }
     }
@@ -88,6 +88,19 @@ impl BlockCache {
         let excess = files.len() - MAX_BLOCKS;
         for (path, _) in files.into_iter().take(excess) {
             let _ = fs::remove_file(path);
+        }
+    }
+
+    /// 清掉全部磁盘块。块是按「挂载名 + 路径」的哈希存的，没法只删某一次挂载，
+    /// 所以换账号 / 强制刷新时整批清掉；最坏后果是下次要重新缓存一遍头尾块。
+    pub fn clear_all(&self) {
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if entry.metadata().map(|m| m.is_file()).unwrap_or(false) {
+                let _ = fs::remove_file(entry.path());
+            }
         }
     }
 }
@@ -181,6 +194,19 @@ impl CacheMgr {
             }
             if fs::remove_file(&path).is_ok() {
                 excess = excess.saturating_sub(size);
+            }
+        }
+    }
+
+    /// 清掉全部整文件缓存（≤8MB 的小文件内容）。
+    /// 换账号之后旧缓存装的是别的账号的文件，必须整批作废，只删挂载子目录不够。
+    pub fn clear_all(&self) {
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if entry.metadata().map(|m| m.is_file()).unwrap_or(false) {
+                let _ = fs::remove_file(entry.path());
             }
         }
     }

@@ -315,7 +315,7 @@ fn md5_hex(data: &[u8]) -> String {
     }
     msg.extend_from_slice(&bit_len.to_le_bytes());
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut m = [0u32; 16];
         for (i, slot) in m.iter_mut().enumerate() {
             *slot = u32::from_le_bytes([
@@ -384,7 +384,7 @@ fn sha256_hex(data: &[u8]) -> String {
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -534,7 +534,7 @@ impl DavClient {
             ""
         };
         // 局域网 / 本机地址直连，别让系统代理插一脚
-        let lan = base.host_str().map_or(false, is_lan_host);
+        let lan = base.host_str().is_some_and(is_lan_host);
         let client = build_client(cert, opts.allow_bad_cert, lan, false)?;
         let stream_client = build_client(cert, opts.allow_bad_cert, lan, true)?;
         Ok(Self {
@@ -560,10 +560,6 @@ impl DavClient {
         Self::new(&DavOptions::from_config(cfg))
     }
 
-    pub fn mode(&self) -> AuthMode {
-        self.inner.mode
-    }
-
     fn url_for(&self, path: &str) -> String {
         let base = self.inner.base.as_str().trim_end_matches('/');
         let rel = path.trim().trim_start_matches('/');
@@ -584,9 +580,7 @@ impl DavClient {
 
     fn digest_header(&self, method: &str, uri: &str, ch: &Challenge) -> Option<String> {
         // 算法跟着服务端挑战走：MD5 / MD5-sess / SHA-256 / SHA-256-sess
-        if digest_hash(&ch.algorithm, b"").is_none() {
-            return None;
-        }
+        digest_hash(&ch.algorithm, b"")?;
         let sess = ch.algorithm.trim().trim_matches('"').to_ascii_lowercase().ends_with("-sess");
         let nc = self.inner.nc.fetch_add(1, Ordering::SeqCst) + 1;
         let nc_str = format!("{:08x}", nc);
@@ -833,11 +827,10 @@ impl DavClient {
                         "href" => tag = "href".into(),
                         "getcontentlength" => tag = "size".into(),
                         "getlastmodified" => tag = "mtime".into(),
-                        "collection" => {
-                            if in_response {
+                        "collection"
+                            if in_response => {
                                 is_dir = true;
                             }
-                        }
                         _ => {}
                     }
                 }
@@ -1101,6 +1094,12 @@ impl DavClient {
 
     /// 服务端复制（COPY），给「复制粘贴」留的接口；
     /// 有些网盘不支持 COPY，调用方要能接受失败再退回本地搬运。
+    /// 服务端直接复制（WebDAV COPY）。
+    ///
+    /// 注意：WinFsp 的文件系统接口没有「复制」回调——资源管理器里的复制永远是
+    /// 读源 + 写目标，拦不到，也就换不成 COPY。这里留着是给将来界面内的
+    /// 「复制到…」用的，目前没有调用点。
+    #[allow(dead_code)]
     pub fn copy_to(&self, from: &str, to: &str, overwrite: bool) -> Result<(), String> {
         if from == to {
             return Ok(());

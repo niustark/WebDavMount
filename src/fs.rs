@@ -128,12 +128,14 @@ pub fn fetch_quota(cfg: &MountInstance) -> Option<VolumeStats> {
     })
 }
 
-/// 后台刷新配额：拿到真实配额就换成配额，拿不到保留原有数值
-pub fn refresh_volume(cfg: &MountInstance, shared: &SharedVolume) {
+/// 后台刷新配额：拿到真实配额就换成配额，拿不到保留原有数值。
+/// 返回 true 表示这一轮真的问到了服务端配额。
+pub fn refresh_volume(cfg: &MountInstance, shared: &SharedVolume) -> bool {
     if let Some(stats) = fetch_quota(cfg) {
         if let Ok(mut guard) = shared.lock() {
             *guard = stats;
         }
+        true
     } else {
         let local = detect_volume(cfg);
         if let Ok(mut guard) = shared.lock() {
@@ -142,6 +144,7 @@ pub fn refresh_volume(cfg: &MountInstance, shared: &SharedVolume) {
                 *guard = local;
             }
         }
+        false
     }
 }
 
@@ -543,18 +546,20 @@ pub struct Handle {
 
 impl Handle {
     fn new(path: &str, is_dir: bool, modified: Option<u64>) -> Self {
-        let mut info = FileInfo::default();
-        info.file_attributes = if is_dir {
-            FILE_ATTRIBUTE_DIRECTORY
-        } else {
-            FILE_ATTRIBUTE_NORMAL
-        };
         // 远端给了时间戳就用远端的，没给才回落到当前时间
         let stamp = modified.map(unix_to_filetime).unwrap_or_else(now_filetime);
-        info.creation_time = stamp;
-        info.last_write_time = stamp;
-        info.last_access_time = stamp;
-        info.change_time = stamp;
+        let info = FileInfo {
+            file_attributes: if is_dir {
+                FILE_ATTRIBUTE_DIRECTORY
+            } else {
+                FILE_ATTRIBUTE_NORMAL
+            },
+            creation_time: stamp,
+            last_write_time: stamp,
+            last_access_time: stamp,
+            change_time: stamp,
+            ..Default::default()
+        };
         Self {
             path: std::sync::Mutex::new(path.to_string()),
             is_dir,
@@ -701,6 +706,9 @@ impl MetaCache {
         self.order.retain(|k| k != key);
     }
 
+    /// 整体作废目录缓存：服务端内容大改（批量上传/删除）或换了账号后一次全清。
+    /// 目前没有调用点——日常失效走按路径 remove，留着给「强制刷新」用。
+    #[allow(dead_code)]
     fn clear(&mut self) {
         self.map.clear();
         self.order.clear();
@@ -1181,7 +1189,7 @@ impl FileSystemContext for WebDavFs {
         // 下载失败（网盘限流、超时）时删除直接报错，用户看到的就是「删不掉」。
         const DELETE_ACCESS: u32 = 0x0001_0000;
         const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
-        let access_bits = granted_access as u32;
+        let access_bits = granted_access;
         let for_delete =
             access_bits & DELETE_ACCESS != 0 || create_options & FILE_DELETE_ON_CLOSE != 0;
         let handle = if path.is_empty() {
@@ -1810,7 +1818,7 @@ fn wait_drive_ready(drive: char) {
 fn mount_dir_for(cfg: &MountInstance) -> std::path::PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir())
+        .unwrap_or_else(std::env::temp_dir)
         .join("WebDavMount")
         .join("mnt");
     let key: String = cfg
@@ -1962,11 +1970,12 @@ pub struct Mounted {
     pub host: FileSystemHost<'static>,
     pub _init: FspInit,
     pub drive: char,
-    pub volume: SharedVolume,
     /// 空闲探活 / 断线重连用
     pub dav: DavClient,
     /// 卷实际挂在这个本地空目录上，盘符是后加上去的映射
     pub mount_dir: std::path::PathBuf,
+    /// 配额刷新线程的退出信号，卸载时置 true
+    pub stop_quota: Arc<AtomicBool>,
 }
 
 /// 删除失败提醒的节流：批量删除失败时最多 60 秒提醒一次
@@ -2088,7 +2097,7 @@ pub fn start_instance(cfg: &MountInstance) -> Result<Mounted, String> {
             "盘符映射到目录失败，回退为直接挂盘符 {}:",
             drive
         ));
-        let _ = host.unmount();
+        host.unmount();
         let _ = std::fs::remove_dir(&mount_dir);
         let _ = host.mount(format!("{}:", drive));
     }    // 挂载成功后再设图标，避免挂载失败还留下一堆注册表垃圾
@@ -2098,21 +2107,80 @@ pub fn start_instance(cfg: &MountInstance) -> Result<Mounted, String> {
         .map(|p| format!("\"{}\",0", p.display()));
     set_drive_icon(drive, icon.as_deref());
     wait_drive_ready(drive);
+    // 服务端配额：只有实现 RFC 4331 的网盘才给真值（123pan 的 PROPFIND 直接 404，
+    // 只能靠 get_volume_info 里的 100 TB 兜底）。一次 PROPFIND 在慢网盘上要十几秒，
+    // 所以放后台线程轮询，绝不挂在挂载或卷信息回调里。
+    let stop_quota = Arc::new(AtomicBool::new(false));
+    {
+        let cfg_quota = cfg.clone();
+        let volume_for_quota = volume.clone();
+        let stop = stop_quota.clone();
+        std::thread::spawn(move || {
+            // 只记第一轮的结论，之后每 60 秒的轮询不再刷日志
+            let mut logged = false;
+            while !stop.load(Ordering::Relaxed) {
+                let got = refresh_volume(&cfg_quota, &volume_for_quota);
+                if !logged {
+                    logged = true;
+                    if got {
+                        let (used, total) = volume_for_quota
+                            .lock()
+                            .map(|v| (v.used, v.total))
+                            .unwrap_or((0, 0));
+                        crate::tray::log(&format!(
+                            "{}: 服务端配额 已用 {} / 共 {}",
+                            cfg_quota.name,
+                            human_size(used),
+                            human_size(total)
+                        ));
+                    } else {
+                        crate::tray::log(&format!(
+                            "{}: 服务端没给配额（PROPFIND 无 RFC 4331 属性），容量按 100 TB 兜底",
+                            cfg_quota.name
+                        ));
+                    }
+                }
+                // 60 秒一轮：足够跟上容量变化，又不至于把服务端刷烦
+                for _ in 0..60 {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+            }
+        });
+    }
     Ok(Mounted {
         host,
         _init: init,
         drive,
-        volume,
         dav,
         mount_dir,
+        stop_quota,
     })
 }
 
 pub fn stop_instance(mounted: &mut Mounted) {
+    mounted.stop_quota.store(true, Ordering::Relaxed);
     mounted.host.stop();
     mounted.host.unmount();
     unmap_drive(mounted.drive);
     let _ = std::fs::remove_dir(&mounted.mount_dir);
     set_drive_icon(mounted.drive, None);
+}
+
+/// 清掉某个挂载的本地缓存：目录列表 + 整文件缓存 + 文件头尾块。
+///
+/// 两种场景必须清：①用户手动点「清缓存」；②换了服务器地址或账号——
+/// 不清的话新账号会看到旧账号的目录内容和文件内容，比没有缓存更难排查。
+/// 只动缓存目录，不碰用户自己的数据和凭据。
+pub fn clear_caches(cache_dir: &str, mount_id: &str, mount_name: &str) {
+    let root = std::path::Path::new(cache_dir);
+    MetaStore::new(&root.join("_meta")).clear_mount(mount_id);
+    // 块缓存和整文件缓存的 key 里只有文件路径、没有挂载 ID，没法只删这一次挂载，
+    // 只能整批清；代价只是这些块下次重新缓存一遍，正确性优先。
+    BlockCache::new(&root.join("_blocks")).clear_all();
+    CacheMgr::new(cache_dir).clear_all();
+    crate::tray::log(&format!("已清空「{}」的本地缓存", mount_name));
 }
 

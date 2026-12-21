@@ -65,12 +65,78 @@ const DEFAULT_INSTALL_DIR: &str = r"D:\Program Files\WebDavMount";
 pub const LEGACY_INSTALL_DIR: &str = r"D:\Program Files\WebDavClient";
 
 pub fn install_root() -> PathBuf {
+    // 便携版：exe 所在目录能写就用它，配置、密码、缓存全都落在程序旁边，
+    // 整个文件夹拷走就是完整的迁移。安装版 exe 在安装目录里、以管理员运行，
+    // 同样命中这一条（结果与注册表里记的 InstallPath 一致）。
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+    {
+        if dir_writable(&dir) {
+            return dir;
+        }
+    }
     if let Some(path) = registry_install_path() {
         if !path.trim().is_empty() {
             return PathBuf::from(path);
         }
     }
     PathBuf::from(DEFAULT_INSTALL_DIR)
+}
+
+/// 目录能不能往里建文件。
+///
+/// 用「打开目录句柄 + 请求 FILE_ADD_FILE」来判断，不落探针文件——
+/// 探针文件一旦被安全软件拦下，就会误判成不可写，还会在用户目录里留垃圾。
+#[cfg(windows)]
+fn dir_writable(dir: &Path) -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            sa: *const core::ffi::c_void,
+            disposition: u32,
+            flags: u32,
+            template: isize,
+        ) -> isize;
+        fn CloseHandle(h: isize) -> i32;
+    }
+    const FILE_ADD_FILE: u32 = 0x0002;
+    const FILE_SHARE_ALL: u32 = 0x0000_0007;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    let path: Vec<u16> = dir
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            FILE_ADD_FILE,
+            FILE_SHARE_ALL,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    unsafe {
+        CloseHandle(handle);
+    }
+    true
+}
+
+#[cfg(not(windows))]
+fn dir_writable(_dir: &Path) -> bool {
+    false
 }
 
 /// 读取 `Software\WebDavMount` 下的 InstallPath（安装器写 HKCU）。
@@ -304,9 +370,10 @@ pub fn default_true() -> bool {
     true
 }
 
-/// 公开的版本清单（仓库根目录的 version.json，走 raw 直链）
+/// 公开的版本清单：走 jsdelivr 的国内节点，直连就能打开，不依赖任何代理软件。
+/// raw.githubusercontent.com 在国内基本连不上，别再改回去。
 pub fn default_manifest_url() -> String {
-    "https://raw.githubusercontent.com/niustark/webdavmount/main/version.json".to_string()
+    "https://testingcf.jsdelivr.net/gh/niustark/webdavmount@main/version.json".to_string()
 }
 
 /// 蓝奏云下载文件夹（提取码在提示条里给出，不写在 URL 里）
@@ -346,6 +413,15 @@ pub fn load_settings() -> GlobalSettings {
     // 否则装完永远不检查新版本
     if settings.update_manifest_url.trim().is_empty() {
         settings.update_manifest_url = default_manifest_url();
+    }
+    // 老配置存的是 GitHub raw 直链，国内直连必超时。用户没自己改过的话，
+    // 就地换到国内能打开的镜像；换完顺手写回，下次启动不用再判断。
+    if settings
+        .update_manifest_url
+        .contains("raw.githubusercontent.com")
+    {
+        settings.update_manifest_url = default_manifest_url();
+        save_settings(&settings);
     }
     if settings.update_page_url.trim().is_empty() {
         settings.update_page_url = default_page_url();
