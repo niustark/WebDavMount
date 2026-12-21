@@ -19,40 +19,7 @@ const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 
-/// 卷容量来源：服务端配额 / 本地缓存上限
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VolumeSource {
-    /// WebDAV 服务端返回的 quota 属性，是网盘真实容量
-    Quota,
-    /// 服务端不支持 quota（如 123pan），退化为「最大缓存 - 已缓存占用」
-    Cache,
-}
 
-#[derive(Clone, Copy, Debug)]
-pub struct VolumeStats {
-    pub total: u64,
-    pub free: u64,
-    pub used: u64,
-    pub source: VolumeSource,
-}
-
-pub type SharedVolume = Arc<Mutex<VolumeStats>>;
-
-/// 缓存目录当前占用（缓存文件都在同一层，直接求和）
-fn dir_usage(path: &str) -> u64 {
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return 0;
-    };
-    let mut total = 0u64;
-    for entry in entries.flatten() {
-        if let Ok(meta) = entry.metadata() {
-            if meta.is_file() {
-                total = total.saturating_add(meta.len());
-            }
-        }
-    }
-    total
-}
 
 fn human_size(bytes: u64) -> String {
     const K: f64 = 1024.0;
@@ -100,53 +67,6 @@ fn clear_upload_offset(cache_dir: &str, path: &str) {
     let _ = std::fs::remove_file(upload_state_path(cache_dir, path));
 }
 
-/// 只算命中的本地缓存占用，绝不联网。
-/// 这个函数在 UI 线程里被调用，一旦发网络请求就可能把整个界面冻住。
-pub fn detect_volume(cfg: &MountInstance) -> VolumeStats {
-    let _ = std::fs::create_dir_all(&cfg.cache_dir);
-    let limit = crate::cache::CACHE_LIMIT_GB * 1024 * 1024 * 1024;
-    let used = dir_usage(&cfg.cache_dir).min(limit);
-    VolumeStats {
-        total: limit,
-        free: limit.saturating_sub(used),
-        used,
-        source: VolumeSource::Cache,
-    }
-}
-
-/// 服务端配额只能在后台线程问。
-/// 网络慢或服务端不支持时耗时可达十几秒，放 UI 线程就是假死。
-pub fn fetch_quota(cfg: &MountInstance) -> Option<VolumeStats> {
-    let dav = DavClient::from_config(cfg).ok()?;
-    let (used, available) = dav.quota()?;
-    let total = used.saturating_add(available);
-    Some(VolumeStats {
-        total,
-        free: available,
-        used,
-        source: VolumeSource::Quota,
-    })
-}
-
-/// 后台刷新配额：拿到真实配额就换成配额，拿不到保留原有数值。
-/// 返回 true 表示这一轮真的问到了服务端配额。
-pub fn refresh_volume(cfg: &MountInstance, shared: &SharedVolume) -> bool {
-    if let Some(stats) = fetch_quota(cfg) {
-        if let Ok(mut guard) = shared.lock() {
-            *guard = stats;
-        }
-        true
-    } else {
-        let local = detect_volume(cfg);
-        if let Ok(mut guard) = shared.lock() {
-            // 服务端不给配额时只更新本地缓存占用，别把已有配额覆盖掉
-            if guard.source != VolumeSource::Quota {
-                *guard = local;
-            }
-        }
-        false
-    }
-}
 
 fn norm(raw: &str) -> String {
     raw.replace('\\', "/").trim_matches('/').to_string()
@@ -584,7 +504,6 @@ pub struct WebDavFs {
     blocks: BlockCache,
     /// 已经预热过头/尾块的文件，避免同一目录反复抓
     warmed: Arc<Mutex<std::collections::HashSet<String>>>,
-    volume: SharedVolume,
     /// 目录列举的串行闸门。123 盘这类网盘被并发轰炸 PROPFIND 时，
     /// 会返回「只有自身、没有子项」的合法 207，看起来就像目录被清空了。
     /// 同一挂载的列举请求全部排队，两条之间还留一点间隔。
@@ -778,7 +697,7 @@ fn now_secs() -> u64 {
 }
 
 impl WebDavFs {
-    pub fn new(cfg: &MountInstance, volume: SharedVolume) -> Result<Self, String> {
+    pub fn new(cfg: &MountInstance) -> Result<Self, String> {
         let dav = DavClient::from_config(cfg)?;
         let cache = CacheMgr::new(&cfg.cache_dir);
         // 元数据缓存放在缓存目录下的独立子目录，和文件缓存分开，互不影响
@@ -792,7 +711,6 @@ impl WebDavFs {
             store: Arc::new(store),
             blocks,
             warmed: Arc::new(Mutex::new(std::collections::HashSet::new())),
-            volume,
             prop_gate: Arc::new(PropGate::new()),
         })
     }
@@ -1277,30 +1195,14 @@ impl FileSystemContext for WebDavFs {
     }
 
     fn get_volume_info(&self, out: &mut VolumeInfo) -> FspResult<()> {
-        // 容量取自后台异步刷新出来的配额快照（每 60 秒一次），
-        // 挂在这条路径上不做任何网络请求，也就不会拖慢资源管理器。
-        let stats = self
-            .volume
-            .lock()
-            .map(|s| *s)
-            .unwrap_or(VolumeStats {
-                total: 0,
-                free: 0,
-                used: 0,
-                source: VolumeSource::Cache,
-            });
-        if stats.source == VolumeSource::Quota {
-            out.total_size = stats.total;
-            out.free_size = stats.free;
-        } else {
-            // 服务端不给配额（123pan 的 PROPFIND 不支持 RFC 4331，直接 404）。
-            // 这里绝不能报 0：资源管理器会显示「共 0 字节、可用 0 字节」，
-            // 往盘里复制文件时 Windows 一算可用空间就判「磁盘空间不足」直接拒绝。
-            // 给个足够大的估算值让写入能开始，真实上限由服务端在写入时把关。
-            const FALLBACK_TOTAL: u64 = 100 * 1024 * 1024 * 1024 * 1024; // 100 TB
-            out.total_size = FALLBACK_TOTAL;
-            out.free_size = FALLBACK_TOTAL.saturating_sub(stats.used);
-        }
+        // 不再问服务端容量：绝大多数网盘不实现 RFC 4331 的 quota 属性
+        // （123pan 的 PROPFIND 直接 404），问一次还要十几秒，纯属白跑。
+        // 这里绝不能报 0：资源管理器会显示「共 0 字节、可用 0 字节」，
+        // 往盘里复制文件时 Windows 一算可用空间就判「磁盘空间不足」直接拒绝。
+        // 给个固定的大值让写入能开始，真实上限由服务端在写入时把关。
+        const FALLBACK_TOTAL: u64 = 100 * 1024 * 1024 * 1024 * 1024; // 100 TB
+        out.total_size = FALLBACK_TOTAL;
+        out.free_size = FALLBACK_TOTAL;
         out.set_volume_label(&self.cfg.name);
         Ok(())
     }
@@ -1974,8 +1876,6 @@ pub struct Mounted {
     pub dav: DavClient,
     /// 卷实际挂在这个本地空目录上，盘符是后加上去的映射
     pub mount_dir: std::path::PathBuf,
-    /// 配额刷新线程的退出信号，卸载时置 true
-    pub stop_quota: Arc<AtomicBool>,
 }
 
 /// 删除失败提醒的节流：批量删除失败时最多 60 秒提醒一次
@@ -2053,8 +1953,7 @@ pub fn start_instance(cfg: &MountInstance) -> Result<Mounted, String> {
     // 资源管理器所有请求堵在后面，表现出来就是「未响应」。
     params.guard_strategy = OperationGuardStrategy::Fine;
 
-    let volume = Arc::new(Mutex::new(detect_volume(cfg)));
-    let fs = WebDavFs::new(cfg, volume.clone())?;
+    let fs = WebDavFs::new(cfg)?;
     let dav = fs.dav_handle();
     // 挂载前先把上一个进程可能留下的死盘符清掉，否则 Windows 会把请求继续发给旧卷
     clear_stale_mount(drive);
@@ -2107,61 +2006,16 @@ pub fn start_instance(cfg: &MountInstance) -> Result<Mounted, String> {
         .map(|p| format!("\"{}\",0", p.display()));
     set_drive_icon(drive, icon.as_deref());
     wait_drive_ready(drive);
-    // 服务端配额：只有实现 RFC 4331 的网盘才给真值（123pan 的 PROPFIND 直接 404，
-    // 只能靠 get_volume_info 里的 100 TB 兜底）。一次 PROPFIND 在慢网盘上要十几秒，
-    // 所以放后台线程轮询，绝不挂在挂载或卷信息回调里。
-    let stop_quota = Arc::new(AtomicBool::new(false));
-    {
-        let cfg_quota = cfg.clone();
-        let volume_for_quota = volume.clone();
-        let stop = stop_quota.clone();
-        std::thread::spawn(move || {
-            // 只记第一轮的结论，之后每 60 秒的轮询不再刷日志
-            let mut logged = false;
-            while !stop.load(Ordering::Relaxed) {
-                let got = refresh_volume(&cfg_quota, &volume_for_quota);
-                if !logged {
-                    logged = true;
-                    if got {
-                        let (used, total) = volume_for_quota
-                            .lock()
-                            .map(|v| (v.used, v.total))
-                            .unwrap_or((0, 0));
-                        crate::tray::log(&format!(
-                            "{}: 服务端配额 已用 {} / 共 {}",
-                            cfg_quota.name,
-                            human_size(used),
-                            human_size(total)
-                        ));
-                    } else {
-                        crate::tray::log(&format!(
-                            "{}: 服务端没给配额（PROPFIND 无 RFC 4331 属性），容量按 100 TB 兜底",
-                            cfg_quota.name
-                        ));
-                    }
-                }
-                // 60 秒一轮：足够跟上容量变化，又不至于把服务端刷烦
-                for _ in 0..60 {
-                    if stop.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    std::thread::sleep(std::time::Duration::from_secs(1));
-                }
-            }
-        });
-    }
     Ok(Mounted {
         host,
         _init: init,
         drive,
         dav,
         mount_dir,
-        stop_quota,
     })
 }
 
 pub fn stop_instance(mounted: &mut Mounted) {
-    mounted.stop_quota.store(true, Ordering::Relaxed);
     mounted.host.stop();
     mounted.host.unmount();
     unmap_drive(mounted.drive);

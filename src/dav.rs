@@ -1130,61 +1130,6 @@ impl DavClient {
     pub fn probe(&self) -> bool {
         self.propfind("", "0").is_ok()
     }
-
-    /// 读取 WebDAV 配额：(已用字节, 可用字节)。服务端不支持时返回 None。
-    pub fn quota(&self) -> Option<(u64, u64)> {
-        const BODY: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
-<propfind xmlns=\"DAV:\"><prop><quota-used-bytes/><quota-available-bytes/></prop></propfind>";
-        let resp = self
-            .execute(
-                Method::from_bytes(b"PROPFIND").ok()?,
-                "",
-                vec![
-                    ("Depth", "0".to_string()),
-                    ("Content-Type", "application/xml; charset=utf-8".to_string()),
-                ],
-                Some(BODY.as_bytes().to_vec()),
-            )
-            .ok()?;
-        if !resp.status().is_success() && resp.status().as_u16() != 207 {
-            return None;
-        }
-        let text = resp.text().ok()?;
-        let mut reader = Reader::from_str(&text);
-        reader.config_mut().trim_text(true);
-        let mut tag = String::new();
-        let mut used = None;
-        let mut available = None;
-        loop {
-            match reader.read_event() {
-                Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
-                    let name = local_name(e.name().as_ref());
-                    if name == "quota-used-bytes" || name == "quota-available-bytes" {
-                        tag = name;
-                    }
-                }
-                Ok(Event::Text(e)) => {
-                    if !tag.is_empty() {
-                        if let Ok(v) = e.unescape().unwrap_or_default().trim().parse::<u64>() {
-                            if tag == "quota-used-bytes" {
-                                used = Some(v);
-                            } else {
-                                available = Some(v);
-                            }
-                        }
-                        tag.clear();
-                    }
-                }
-                Ok(Event::Eof) => break,
-                Err(_) => break,
-                _ => {}
-            }
-        }
-        match (used, available) {
-            (Some(u), Some(a)) => Some((u, a)),
-            _ => None,
-        }
-    }
 }
 
 #[cfg(test)]
