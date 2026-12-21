@@ -97,8 +97,11 @@ pub fn check(manifest_url: &str, page_url: &str) -> Result<Option<UpdateInfo>, S
     }
 }
 
-/// 主源连不上时的备用镜像：gh-proxy 转发 GitHub raw，国内直连可用
-pub const MANIFEST_MIRROR: &str = "https://gh-proxy.com/https://raw.githubusercontent.com/niustark/webdavmount/main/version.json";
+/// 备用镜像：jsdelivr 的国内节点。
+/// 比 gh-proxy 稳，但对分支有最长 12 小时缓存，新版本可能延迟半天才可见，
+/// 所以只当兜底。
+pub const MANIFEST_MIRROR: &str =
+    "https://testingcf.jsdelivr.net/gh/niustark/webdavmount@main/version.json";
 
 /// 按顺序试候选清单地址：前一个连不上/解析失败就换下一个，全失败才报错
 pub fn check_any(candidates: &[&str], page_url: &str) -> Result<Option<UpdateInfo>, String> {

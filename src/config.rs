@@ -370,10 +370,13 @@ pub fn default_true() -> bool {
     true
 }
 
-/// 公开的版本清单：走 jsdelivr 的国内节点，直连就能打开，不依赖任何代理软件。
+/// 公开的版本清单：gh-proxy 转发 GitHub raw，国内直连就能打开、且实时回源。
+/// jsdelivr 虽然更稳但对分支有最长 12 小时缓存，发版后要等半天才看得到，
+/// 所以只作备用（见 update::MANIFEST_MIRROR）。
 /// raw.githubusercontent.com 在国内基本连不上，别再改回去。
 pub fn default_manifest_url() -> String {
-    "https://testingcf.jsdelivr.net/gh/niustark/webdavmount@main/version.json".to_string()
+    "https://gh-proxy.com/https://raw.githubusercontent.com/niustark/webdavmount/main/version.json"
+        .to_string()
 }
 
 /// 蓝奏云下载文件夹（提取码在提示条里给出，不写在 URL 里）
@@ -414,12 +417,14 @@ pub fn load_settings() -> GlobalSettings {
     if settings.update_manifest_url.trim().is_empty() {
         settings.update_manifest_url = default_manifest_url();
     }
-    // 老配置存的是 GitHub raw 直链，国内直连必超时。用户没自己改过的话，
-    // 就地换到国内能打开的镜像；换完顺手写回，下次启动不用再判断。
-    if settings
-        .update_manifest_url
-        .contains("raw.githubusercontent.com")
-    {
+    // 这两个是我们以前内置过的地址：GitHub raw 国内连不上，jsdelivr 有半天缓存。
+    // 用户没自己改过的话就地换成当前默认源，换完写回，下次启动不用再判断。
+    // 注意要精确比较——新默认值的转发地址里也含 raw.githubusercontent.com。
+    const LEGACY_MANIFESTS: [&str; 2] = [
+        "https://raw.githubusercontent.com/niustark/webdavmount/main/version.json",
+        "https://testingcf.jsdelivr.net/gh/niustark/webdavmount@main/version.json",
+    ];
+    if LEGACY_MANIFESTS.contains(&settings.update_manifest_url.trim()) {
         settings.update_manifest_url = default_manifest_url();
         save_settings(&settings);
     }
