@@ -89,6 +89,24 @@ fn autostart_enabled() -> bool {
 #[cfg(not(windows))]
 fn set_autostart(_enable: bool) {}
 
+/// 服务器地址容错：很多人习惯只填「主机:端口/路径」，漏了协议头。
+/// 这里统一补上 http://，免得拖到挂载时才看到「无效的 WebDAV 地址」。
+fn normalize_webdav_url(raw: &str) -> String {
+    let u = raw.trim();
+    if u.is_empty() {
+        return String::new();
+    }
+    // 已经写了协议（http:// https:// …）就原样保留，只去掉首尾空白
+    if u.contains("://") {
+        return u.to_string();
+    }
+    // 协议相对写法 //host/path
+    if let Some(rest) = u.strip_prefix("//") {
+        return format!("http://{}", rest);
+    }
+    format!("http://{}", u)
+}
+
 fn human(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
@@ -802,6 +820,7 @@ impl App {
                     ui.add_sized(
                         [col_w, row_h],
                         egui::TextEdit::singleline(&mut edit.webdav_url)
+                            .hint_text("例：https://主机:端口/路径")
                             .margin(egui::Margin::symmetric(6.0, 4.0)),
                     );
                 });
@@ -947,6 +966,7 @@ impl App {
         if save {
             let mut item = self.editing.take().unwrap();
             item.normalize();
+            item.webdav_url = normalize_webdav_url(&item.webdav_url);
             item.cache_dir = self.settings.cache_dir.clone();
             if item.webdav_url.trim().is_empty() {
                 self.editor_error = Some(("服务器地址不能为空".to_string(), Instant::now()));
