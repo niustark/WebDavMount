@@ -1,6 +1,9 @@
 # 编译产物
 /target/
 
+# 本地工具链静态库副本（6.6 MB，未被任何代码引用，不入库）
+/lib/
+
 # 安装包与运行时（通过 GitHub Releases 发布，不入库）
 /setup/*.exe
 /setup/*.msi
