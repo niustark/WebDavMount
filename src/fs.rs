@@ -21,19 +21,6 @@ const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 
 
 
-fn human_size(bytes: u64) -> String {
-    const K: f64 = 1024.0;
-    let b = bytes as f64;
-    if b >= K * K * K {
-        format!("{:.1} GB", b / (K * K * K))
-    } else if b >= K * K {
-        format!("{:.1} MB", b / (K * K))
-    } else if b >= K {
-        format!("{:.1} KB", b / K)
-    } else {
-        format!("{} B", bytes)
-    }
-}
 
 /// 上传断点记录：文件名按远端路径哈希，内容是「已确认写入远端的字节数」。
 /// 放在缓存目录下的 _upload 子目录，和文件缓存分开，清理缓存时不会误伤。
@@ -690,10 +677,7 @@ fn is_media(name: &str) -> bool {
 }
 
 fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    crate::util::now_secs()
 }
 
 impl WebDavFs {
@@ -1481,12 +1465,12 @@ impl WebDavFs {
                 crate::tray::log(&format!(
                     "上传完成 {}（{}，{}）",
                     path,
-                    human_size(total),
+                    crate::util::human_bytes(total),
                     if resumed { "断点续传" } else { "完整上传" }
                 ));
                 crate::tray::notify(
                     "上传完成",
-                    &format!("{}（{}）", short_name, human_size(total)),
+                    &format!("{}（{}）", short_name, crate::util::human_bytes(total)),
                     false,
                 );
                 // 只有真传成功才清脏标记，否则下次 flush / 关闭还能再试一次
@@ -1933,12 +1917,7 @@ pub fn start_instance(cfg: &MountInstance) -> Result<Mounted, String> {
     // 这两项都留 0 的话，同时挂两个盘就成了两个「同一个卷」，
     // 挂载管理器会纠结几十秒才肯把盘符认下来——用户看到的就是
     // 刚重启那半分钟「Y:\ 找不到路径」。按挂载 ID 算一个稳定的唯一值。
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in cfg.id.as_bytes() {
-        hash ^= *b as u64;
-        hash = hash.wrapping_mul(0x100_0000_01b3);
-    }
-    let serial = (hash as u32) | 0x0001_0000;
+    let serial = (crate::util::fnv1a(&cfg.id) as u32) | 0x0001_0000;
     volume_params.volume_serial_number(serial);
     // 2020-01-01 的 FILETIME 基准 + 序列号秒数，保证每个挂载各不相同又稳定
     volume_params.volume_creation_time(132_223_104_000_000_000 + (serial as u64) * 10_000_000);
@@ -1957,8 +1936,16 @@ pub fn start_instance(cfg: &MountInstance) -> Result<Mounted, String> {
     let dav = fs.dav_handle();
     // 挂载前先把上一个进程可能留下的死盘符清掉，否则 Windows 会把请求继续发给旧卷
     clear_stale_mount(drive);
-    let mut host = FileSystemHost::new_with_options(params, fs)
-        .map_err(|e| format!("创建文件系统失败: 错误码 0x{:08X}", e.code().0))?;
+    let mut host = FileSystemHost::new_with_options(params, fs).map_err(|e| {
+        crate::tray::log(&format!(
+            "创建文件系统失败，环境：{}",
+            crate::winfsp_env_summary()
+        ));
+        format!(
+            "创建文件系统失败: {}",
+            crate::explain_winfsp_status(e.code().0)
+        )
+    })?;
     // 挂载点要在文件系统启动前设好：目录挂载点走的是「创建重解析点」，
     // 必须在分发器还没跑起来的时候设，否则会报 0xD0000035。
     // 先挂到本地空目录，再把盘符 subst 过去：盘符立刻可打开，
@@ -1976,8 +1963,8 @@ pub fn start_instance(cfg: &MountInstance) -> Result<Mounted, String> {
         match host.mount(&mount_dir) {
             Ok(_) => dir_ok = true,
             Err(e) => crate::tray::log(&format!(
-                "目录挂载失败 0x{:08X}：{}",
-                e.code().0,
+                "目录挂载失败 {}：{}",
+                crate::explain_winfsp_status(e.code().0),
                 mount_dir.display()
             )),
         }
@@ -1985,11 +1972,19 @@ pub fn start_instance(cfg: &MountInstance) -> Result<Mounted, String> {
         crate::tray::log(&format!("创建挂载目录失败：{}", mount_dir.display()));
     }
     if !dir_ok {
-        host.mount(format!("{}:", drive))
-            .map_err(|e| format!("挂载盘符失败: 错误码 0x{:08X}", e.code().0))?;
+        host.mount(format!("{}:", drive)).map_err(|e| {
+            format!(
+                "挂载盘符失败: {}",
+                crate::explain_winfsp_status(e.code().0)
+            )
+        })?;
     }
-    host.start()
-        .map_err(|e| format!("启动文件系统失败: 错误码 0x{:08X}", e.code().0))?;
+    host.start().map_err(|e| {
+        format!(
+            "启动文件系统失败: {}",
+            crate::explain_winfsp_status(e.code().0)
+        )
+    })?;
     if dir_ok && !map_drive_to_dir(drive, &mount_dir) {
         // 盘符映射不上：退回直接挂盘符
         crate::tray::log(&format!(
@@ -1999,7 +1994,8 @@ pub fn start_instance(cfg: &MountInstance) -> Result<Mounted, String> {
         host.unmount();
         let _ = std::fs::remove_dir(&mount_dir);
         let _ = host.mount(format!("{}:", drive));
-    }    // 挂载成功后再设图标，避免挂载失败还留下一堆注册表垃圾
+    }
+    // 挂载成功后再设图标，避免挂载失败还留下一堆注册表垃圾
     let icon = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("WebDavMount.ico")))

@@ -3,7 +3,6 @@
 //! WinFsp 的 cleanup 回调在线程池里跑上传，GUI 在主线程读进度，
 //! 两边靠这个全局管理器传递；用 OnceLock 免得把句柄一路透传进 WebDavFs。
 
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -182,10 +181,14 @@ impl UploadManager {
     }
 
     pub fn has_running(&self) -> bool {
+        self.running_count() > 0
+    }
+
+    fn running_count(&self) -> usize {
         self.tasks
             .lock()
-            .map(|tasks| tasks.iter().any(|t| t.status == Status::Running))
-            .unwrap_or(false)
+            .map(|tasks| tasks.iter().filter(|t| t.status == Status::Running).count())
+            .unwrap_or(0)
     }
 }
 
@@ -197,32 +200,7 @@ pub fn global() -> &'static UploadManager {
 
 /// 当前正在跑的上传数量。退出时靠它决定要不要弹「还有 N 个文件在上传」的确认框；
 /// 界面本身是按 snapshot() 逐条画卡片，不用这个计数。
+/// 直接数内部状态，不走 snapshot()——那会为每个任务克隆一份字符串。
 pub fn active_count() -> usize {
-    global()
-        .snapshot()
-        .iter()
-        .filter(|t| t.status == Status::Running)
-        .count()
-}
-
-// 保留给后台线程做节流采样用，避免每块都刷 UI
-#[allow(dead_code)]
-pub struct SampleWindow {
-    items: VecDeque<(Instant, u64)>,
-}
-
-#[allow(dead_code)]
-impl SampleWindow {
-    pub fn new() -> Self {
-        Self {
-            items: VecDeque::new(),
-        }
-    }
-
-    pub fn push(&mut self, at: Instant, bytes: u64) {
-        self.items.push_back((at, bytes));
-        while self.items.len() > 8 {
-            self.items.pop_front();
-        }
-    }
+    global().running_count()
 }

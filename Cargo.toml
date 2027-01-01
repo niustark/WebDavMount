@@ -1,6 +1,6 @@
 [package]
 name = "WebDavMount"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2021"
 license-file = "LICENSE"
 build = "build.rs"
@@ -15,10 +15,11 @@ name = "WebDavMountSetup"
 path = "src/bin/setup.rs"
 
 [dependencies]
+ureq = { version = "2", default-features = false, features = ["tls"] }
 eframe = "0.29"
 egui = "0.29"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 quick-xml = "0.37"
+webpki-roots = "0.26"
 url = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -32,7 +33,14 @@ winfsp-sys = "0.2"
 winfsp-sys = { path = "vendor/winfsp-sys" }
 
 [profile.release]
-opt-level = 2
+opt-level = "z"
 lto = true
 strip = true
 codegen-units = 1
+panic = "abort"
+
+# 传输热路径上的依赖单独回速度档：TLS、异步运行时、XML 解析
+[profile.release.package]
+rustls.opt-level = 3
+tokio.opt-level = 3
+quick-xml.opt-level = 3

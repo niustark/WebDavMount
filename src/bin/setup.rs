@@ -631,9 +631,7 @@ fn install(dir: &Path, progress: Progress) -> Result<(), String> {
 
     // 清理老版本遗留
     progress("清理旧版本残留", 0.42);
-    for name in ["WebDavClient.exe", "winfsp-x64.sys"] {
-        let _ = std::fs::remove_file(dir.join(name));
-    }
+    let _ = std::fs::remove_file(dir.join("winfsp-x64.sys"));
     let _ = std::fs::remove_dir_all(dir.join("SxS"));
     let _ = std::fs::create_dir_all(dir.join("Cache"));
 

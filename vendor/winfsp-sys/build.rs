@@ -2,14 +2,7 @@
 use registry::{Data, Hive, Security};
 use std::env;
 use std::fs::File;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-
-static HEADER: &str = r#"
-#include <winfsp/winfsp.h>
-#include <winfsp/fsctl.h>
-#include <winfsp/launch.h>
-"#;
+use std::path::PathBuf;
 
 #[cfg(not(feature = "system"))]
 fn local() -> String {
@@ -68,7 +61,7 @@ fn main() {
         if cfg!(target_env = "msvc") {
             println!("cargo:rustc-link-arg=/DELAYLOAD:winfsp-x64.dll");
         }
-    } else if cfg!(target_os = "windows") && cfg!(target_arch = "i686") {
+    } else if cfg!(target_os = "windows") && cfg!(target_pointer_width = "32") {
         println!("cargo:rustc-link-lib=dylib=winfsp-x86");
         if cfg!(target_env = "msvc") {
             println!("cargo:rustc-link-arg=/DELAYLOAD:winfsp-x86.dll");

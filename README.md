@@ -157,4 +157,4 @@ A：0.1.4 及更早版本退出时只关窗口、没卸挂载，盘符映射会�
 
 - [WinFsp](https://winfsp.dev/)：WinFsp 本体为 GPLv3（含 FLOSS 例外条款），本程序以独立进程方式调用其运行时；
 - `eframe` / `egui`：MIT / Apache-2.0；
-- `reqwest`、`rustls`、`serde`、`quick-xml` 等：各自 MIT / Apache-2.0。
+- [`ureq`、`rustls`、`serde`、`quick-xml` 等：各自 MIT / Apache-2.0。

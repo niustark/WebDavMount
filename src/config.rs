@@ -61,9 +61,6 @@ impl MountInstance {
 /// 优先取安装程序写入注册表的 InstallPath，取不到就用默认安装目录。
 const DEFAULT_INSTALL_DIR: &str = r"D:\Program Files\WebDavMount";
 
-/// 改名前的安装目录，只用于把老配置/老缓存路径迁移过来
-pub const LEGACY_INSTALL_DIR: &str = r"D:\Program Files\WebDavClient";
-
 pub fn install_root() -> PathBuf {
     // 便携版：exe 所在目录能写就用它，配置、密码、缓存全都落在程序旁边，
     // 整个文件夹拷走就是完整的迁移。安装版 exe 在安装目录里、以管理员运行，
@@ -140,10 +137,9 @@ fn dir_writable(_dir: &Path) -> bool {
 }
 
 /// 读取 `Software\WebDavMount` 下的 InstallPath（安装器写 HKCU）。
-/// 新键没有时回退到改名前的 `Software\WebDavClient`，兼容老安装。
 #[cfg(windows)]
 fn registry_install_path() -> Option<String> {
-    registry_install_path_of("WebDavMount").or_else(|| registry_install_path_of("WebDavClient"))
+    registry_install_path_of("WebDavMount")
 }
 
 #[cfg(windows)]
@@ -201,44 +197,6 @@ fn registry_install_path() -> Option<String> {
     None
 }
 
-/// 旧版安装目录推导：exe 位于 `<安装目录>\SxS\sxs.<id>\bin\`，向上回溯三级。
-/// 仅用于把老配置迁移过来。
-fn legacy_install_root() -> PathBuf {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."));
-
-    let mut dir = exe_dir.as_path();
-    if dir
-        .file_name()
-        .map(|n| n.eq_ignore_ascii_case("bin"))
-        .unwrap_or(false)
-    {
-        if let Some(up1) = dir.parent() {
-            let is_sxs_ver = up1
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.to_ascii_lowercase().starts_with("sxs."))
-                .unwrap_or(false);
-            if is_sxs_ver {
-                if let Some(up2) = up1.parent() {
-                    if up2
-                        .file_name()
-                        .map(|n| n.eq_ignore_ascii_case("SxS"))
-                        .unwrap_or(false)
-                    {
-                        if let Some(up3) = up2.parent() {
-                            dir = up3;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    dir.to_path_buf()
-}
-
 /// 默认缓存目录 = 安装目录\Cache
 pub fn default_cache_dir() -> String {
     install_root().join("Cache").to_string_lossy().into_owned()
@@ -280,37 +238,7 @@ impl MountInstance {
 /// 配置存放在独立安装目录下，卸载或换盘符时仍可单独备份
 fn config_path() -> Option<PathBuf> {
     let path = install_root().join("config.json");
-    migrate_legacy(&path, "config.json");
     Some(path)
-}
-
-/// 老版本的配置散落在 %APPDATA%\WebDavClient 或 exe 所在目录（WinFsp 的 SxS 目录）下。
-/// 新的独立目录里还没有配置时，按顺序把第一份找到的搬过来，避免已有挂载配置丢失。
-fn migrate_legacy(target: &Path, file_name: &str) {
-    if target.exists() {
-        return;
-    }
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(dir) = dirs::data_dir() {
-        candidates.push(dir.join("WebDavClient").join(file_name));
-    }
-    candidates.push(PathBuf::from(LEGACY_INSTALL_DIR).join(file_name));
-    candidates.push(legacy_install_root().join(file_name));
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join(file_name));
-        }
-    }
-    for old in candidates {
-        if old.is_file() && old != target {
-            if let Some(parent) = target.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            if fs::copy(&old, target).is_ok() {
-                return;
-            }
-        }
-    }
 }
 
 pub fn load_config() -> Vec<MountInstance> {
@@ -400,7 +328,6 @@ impl Default for GlobalSettings {
 
 fn settings_path() -> Option<PathBuf> {
     let path = install_root().join("settings.json");
-    migrate_legacy(&path, "settings.json");
     Some(path)
 }
 

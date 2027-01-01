@@ -9,11 +9,17 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-const TARGET_PREFIX: &str = "WebDavClient:mount:";
+const TARGET_PREFIX: &str = "WebDavMount:mount:";
+/// 2026-12-29 由 WebDavClient 更名前的键前缀：只用来读旧 secrets.bin 并就地迁移
+const TARGET_PREFIX_LEGACY: &str = "WebDavClient:mount:";
 const STORE_FILE: &str = "secrets.bin";
 
 pub fn target_name(mount_id: &str) -> String {
     format!("{}{}", TARGET_PREFIX, mount_id)
+}
+
+fn legacy_target_name(mount_id: &str) -> String {
+    format!("{}{}", TARGET_PREFIX_LEGACY, mount_id)
 }
 
 /// 把一组密钥序列化成 JSON（password / token / cert_password 可能只有部分存在）
@@ -35,26 +41,37 @@ impl Secrets {
 
 /// 读取某个挂载的密钥；没有记录时返回空结构
 pub fn load(mount_id: &str) -> Secrets {
-    let Some(text) = read_secret(&target_name(mount_id)) else {
-        return Secrets::default();
+    let text = match read_secret(&target_name(mount_id)) {
+        Some(text) => Some(text),
+        None => {
+            // 更名前写下的记录：读到就用新键 + 新熵再存一份，旧键原样留着，
+            // 这样装回旧版本仍然能解锁
+            let text = read_secret(&legacy_target_name(mount_id));
+            if let Some(text) = &text {
+                write_secret(&target_name(mount_id), text);
+            }
+            text
+        }
     };
-    serde_json::from_str(&text).unwrap_or_default()
+    text.and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
 }
 
 /// 写入（或清除）某个挂载的密钥。全空时删除记录，避免残留
 pub fn save(mount_id: &str, secrets: &Secrets) {
-    let target = target_name(mount_id);
     if secrets.is_empty() {
-        delete_secret(&target);
+        delete_secret(&target_name(mount_id));
+        delete_secret(&legacy_target_name(mount_id));
         return;
     }
     if let Ok(text) = serde_json::to_string(secrets) {
-        write_secret(&target, &text);
+        write_secret(&target_name(mount_id), &text);
     }
 }
 
 pub fn remove(mount_id: &str) {
     delete_secret(&target_name(mount_id));
+    delete_secret(&legacy_target_name(mount_id));
 }
 
 fn store_path() -> PathBuf {
@@ -216,7 +233,10 @@ mod dpapi {
     const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
     /// 固定熵：即便别的程序拿到 secrets.bin 和自己用户的 DPAPI 权限，
     /// 不知道这串字节也解不开
-    const ENTROPY: &[u8] = b"WebDavClient/secrets/v1";
+    const ENTROPY: &[u8] = b"WebDavMount/secrets/v1";
+    /// 2026-12-29 由 WebDavClient 更名前的熵：只用于解开旧密文，
+    /// 新写入一律用 ENTROPY（读到时会在 cred::load 里重新加密存一份）
+    const ENTROPY_LEGACY: &[u8] = b"WebDavClient/secrets/v1";
 
     pub fn protect(plain: &[u8]) -> Option<Vec<u8>> {
         let mut data = plain.to_vec();
@@ -253,8 +273,12 @@ mod dpapi {
     }
 
     pub fn unprotect(cipher: &[u8]) -> Option<Vec<u8>> {
+        unprotect_with(cipher, ENTROPY).or_else(|| unprotect_with(cipher, ENTROPY_LEGACY))
+    }
+
+    fn unprotect_with(cipher: &[u8], entropy: &[u8]) -> Option<Vec<u8>> {
         let mut data = cipher.to_vec();
-        let mut ent = ENTROPY.to_vec();
+        let mut ent = entropy.to_vec();
         let in_blob = DataBlob {
             cb_data: data.len() as u32,
             pb_data: data.as_mut_ptr(),

@@ -1,17 +1,16 @@
 use crate::config::MountInstance;
 use quick_xml::events::Event;
 use quick_xml::Reader;
-use reqwest::blocking::{Body, Client, Response};
-use reqwest::{Identity, Method, StatusCode};
-use std::io::{Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use ureq::{Agent, AgentBuilder, Proxy};
 use url::Url;
 
 /// 流式上传用的 reader：每读一块就把累计字节报给进度回调。
 /// 文件句柄是 Option，重试时由工厂重新打开并 seek，读失败时返回 0 字节
-/// 让 reqwest 提前结束这次请求（外层会判状态码并重试）。
+/// 让传输层提前结束这次请求（外层会判状态码并重试）。
 struct ProgressReader {
     file: Option<std::fs::File>,
     sent: u64,
@@ -137,9 +136,9 @@ struct Inner {
     allow_bad_cert: bool,
     /// 局域网地址（不走系统代理），重建客户端时同样要带上
     lan: bool,
-    client: Mutex<Client>,
-    /// 大文件流式上传专用：无整体超时（普通 client 的 10 秒超时会掐断大文件）
-    stream_client: Client,
+    agent: Mutex<Agent>,
+    /// 大文件流式上传专用：无整体超时（普通 agent 的 10 秒超时会掐断大文件）
+    stream_agent: Agent,
     challenge: Mutex<Option<Challenge>>,
     nc: AtomicU64,
 }
@@ -167,41 +166,386 @@ fn is_lan_host(host: &str) -> bool {
     }
 }
 
-fn build_client(
+/// ---------- Base64（Basic 认证与 PEM 解码用，不值得为一个编码再拉依赖） ----------
+const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(B64_TABLE[(n >> 18) as usize & 63] as char);
+        out.push(B64_TABLE[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { B64_TABLE[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { B64_TABLE[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a') as u32 + 26),
+            b'0'..=b'9' => Some((c - b'0') as u32 + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::new();
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for c in text.bytes() {
+        if c.is_ascii_whitespace() || c == b'=' {
+            continue;
+        }
+        acc = (acc << 6) | val(c)?;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Basic 认证头：user:pass 做 Base64
+fn basic_auth_value(user: &str, pass: &str) -> String {
+    format!(
+        "Basic {}",
+        base64_encode(format!("{}:{}", user, pass).as_bytes())
+    )
+}
+
+/// ---------- TLS 连接器：客户端证书 + 放行自签名 ----------
+///
+/// ureq 内置连接器没有这两个能力，reqwest 有。只有配置了其中之一才走这条
+/// 路径；普通 HTTPS 仍用 ureq 默认连接器，不多付一分钱。
+
+struct RustlsStream(ureq::rustls::StreamOwned<ureq::rustls::ClientConnection, Box<dyn ureq::ReadWrite>>);
+
+impl ureq::ReadWrite for RustlsStream {
+    fn socket(&self) -> Option<&std::net::TcpStream> {
+        self.0.get_ref().socket()
+    }
+}
+
+// close_notify 到达时按「流正常结束」处理，别把它当连接错误抛给上层
+impl Read for RustlsStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.0.read(buf) {
+            Ok(n) => Ok(n),
+            Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => Ok(0),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl io::Write for RustlsStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl std::fmt::Debug for RustlsStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("RustlsStream").finish()
+    }
+}
+
+/// 放行任何服务端证书（仅 allow_bad_cert 时启用）。签名本身仍然校验——
+/// 证书不可信只影响「对方是谁」，不放宽「通道是否被篡改」的判定。
+#[derive(Debug)]
+struct AcceptAny {
+    algs: ureq::rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl ureq::rustls::client::danger::ServerCertVerifier for AcceptAny {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &ureq::rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[ureq::rustls::pki_types::CertificateDer<'_>],
+        _server_name: &ureq::rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: ureq::rustls::pki_types::UnixTime,
+    ) -> Result<ureq::rustls::client::danger::ServerCertVerified, ureq::rustls::Error> {
+        Ok(ureq::rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &ureq::rustls::pki_types::CertificateDer<'_>,
+        dss: &ureq::rustls::DigitallySignedStruct,
+    ) -> Result<ureq::rustls::client::danger::HandshakeSignatureValid, ureq::rustls::Error> {
+        ureq::rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &ureq::rustls::pki_types::CertificateDer<'_>,
+        dss: &ureq::rustls::DigitallySignedStruct,
+    ) -> Result<ureq::rustls::client::danger::HandshakeSignatureValid, ureq::rustls::Error> {
+        ureq::rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<ureq::rustls::SignatureScheme> {
+        self.algs.supported_schemes()
+    }
+}
+
+/// 从 PEM 里摘出证书与私钥（DER）。reqwest 的 Identity 也是这个语义：
+/// 一个文件里放证书链 + 一把私钥（PKCS#8 / PKCS#1 / SEC1 都认）。
+fn parse_pem_identity(
+    data: &str,
+) -> Result<(Vec<ureq::rustls::pki_types::CertificateDer<'static>>, ureq::rustls::pki_types::PrivateKeyDer<'static>), String>
+{
+    let mut certs = Vec::new();
+    let mut key: Option<Vec<u8>> = None;
+    let mut rest = data;
+    while let Some(begin) = rest.find("-----BEGIN ") {
+        let label_start = begin + "-----BEGIN ".len();
+        let Some(label_end) = rest[label_start..].find("-----") else {
+            break;
+        };
+        let label = rest[label_start..label_start + label_end].trim().to_string();
+        let body_start = label_start + label_end + 5;
+        let end_marker = format!("-----END {}-----", label);
+        let Some(end) = rest[body_start..].find(&end_marker) else {
+            break;
+        };
+        let body = rest[body_start..body_start + end].to_string();
+        let der = base64_decode(&body)
+            .ok_or_else(|| format!("证书文件里 {} 段的 Base64 解不出来", label))?;
+        match label.as_str() {
+            "CERTIFICATE" => certs.push(ureq::rustls::pki_types::CertificateDer::from(der)),
+            "PRIVATE KEY" => {
+                key = Some(der);
+            }
+            "RSA PRIVATE KEY" | "EC PRIVATE KEY" => {
+                key = Some(der);
+            }
+            _ => {}
+        }
+        rest = &rest[body_start + end + end_marker.len()..];
+    }
+    if certs.is_empty() {
+        return Err("证书文件里没有 CERTIFICATE 段".to_string());
+    }
+    let Some(der) = key else {
+        return Err("证书文件里没有私钥段（需含私钥的 PEM）".to_string());
+    };
+    let key = ureq::rustls::pki_types::PrivateKeyDer::try_from(der)
+        .map_err(|e| format!("私钥格式不认识: {}", e))?;
+    Ok((certs, key))
+}
+
+/// 自定义 TLS 连接器。config 在构造时算一次，连接时直接用。
+struct WdmTls {
+    config: std::sync::Arc<ureq::rustls::ClientConfig>,
+}
+
+impl WdmTls {
+    fn new(cert_path: &str, allow_bad_cert: bool) -> Result<Self, String> {
+        // ureq 默认连接器同样选 ring（见其 rtls.rs），保持一致
+        #[allow(deprecated)]
+        let provider = ureq::rustls::crypto::ring::default_provider();
+        let base = ureq::rustls::ClientConfig::builder_with_provider(provider.clone().into())
+            .with_protocol_versions(&[&ureq::rustls::version::TLS12, &ureq::rustls::version::TLS13])
+            .map_err(|e| format!("TLS 配置不合法: {}", e))?;
+        let cfg = if allow_bad_cert {
+            base.dangerous()
+                .with_custom_certificate_verifier(std::sync::Arc::new(AcceptAny {
+                    algs: provider.signature_verification_algorithms,
+                }))
+        } else {
+            base.with_root_certificates(ureq::rustls::RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+            })
+        };
+        let cfg = if cert_path.trim().is_empty() {
+            cfg.with_no_client_auth()
+        } else {
+            let pem = std::fs::read_to_string(cert_path)
+                .map_err(|e| format!("读取证书失败: {}", e))?;
+            let (certs, key) = parse_pem_identity(&pem)?;
+            cfg.with_client_auth_cert(certs, key)
+                .map_err(|e| format!("加载客户端证书失败: {}", e))?
+        };
+        Ok(Self {
+            config: std::sync::Arc::new(cfg),
+        })
+    }
+}
+
+impl ureq::TlsConnector for WdmTls {
+    fn connect(
+        &self,
+        dns_name: &str,
+        mut io: Box<dyn ureq::ReadWrite>,
+    ) -> Result<Box<dyn ureq::ReadWrite>, ureq::Error> {
+        // rustls 不认带方括号的 IPv6 地址
+        let dns_name = if dns_name.starts_with('[') && dns_name.ends_with(']') {
+            &dns_name[1..dns_name.len() - 1]
+        } else {
+            dns_name
+        };
+        let sni = ureq::rustls::pki_types::ServerName::try_from(dns_name.to_string())
+            .map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidInput, format!("解析 '{}': {}", dns_name, e))
+            })?;
+        let mut sess = ureq::rustls::ClientConnection::new(self.config.clone(), sni)
+            .map_err(|e| io::Error::other(format!("TLS 连接创建失败: {}", e)))?;
+        sess.complete_io(&mut io)
+            .map_err(|e| io::Error::other(format!("TLS 握手失败: {}", e)))?;
+        Ok(Box::new(RustlsStream(ureq::rustls::StreamOwned::new(sess, io))))
+    }
+}
+
+/// ---------- 系统代理（对齐 reqwest 默认行为） ----------
+///
+/// reqwest 默认会读环境变量和 Windows 注册表里的代理设置；ureq 不会自动读，
+/// 这里手动补齐，保证挂墙代理的用户升级后行为不变。
+
+/// 解析注册表 ProxyServer：可能是 "host:port" 或 "http=...;https=..." 两种形态
+fn parse_registry_proxy(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if !raw.contains('=') {
+        return Some(format!("http://{}", raw));
+    }
+    // 分号分隔的按协议映射；HTTPS 流量优先取 https=，没有再退 http=
+    let mut http = None;
+    let mut https = None;
+    for seg in raw.split(';') {
+        let Some((k, v)) = seg.split_once('=') else {
+            continue;
+        };
+        let v = v.trim();
+        if v.is_empty() {
+            continue;
+        }
+        match k.trim().to_ascii_lowercase().as_str() {
+            "https" => https = Some(v),
+            "http" => http = Some(v),
+            _ => {}
+        }
+    }
+    https
+        .or(http)
+        .map(|v| format!("http://{}", v.trim_start_matches("http://")))
+}
+
+/// 代理 URL 规范化：缺 scheme 就补 http://（socks 走各自的 scheme 原样保留）
+fn normalize_proxy_url(v: &str) -> String {
+    let v = v.trim();
+    if v.contains("://") {
+        v.to_string()
+    } else {
+        format!("http://{}", v)
+    }
+}
+
+/// 决定某个主机走哪个代理。None = 直连。
+fn resolve_system_proxy(host: &str) -> Option<String> {
+    let host_lower = host.to_ascii_lowercase();
+    let no_proxy = std::env::var("NO_PROXY")
+        .or_else(|_| std::env::var("no_proxy"))
+        .unwrap_or_default();
+    for entry in no_proxy.split([',', ' ']) {
+        let entry = entry.trim().to_ascii_lowercase();
+        if entry.is_empty() {
+            continue;
+        }
+        let entry = entry.trim_start_matches('.');
+        if entry == "*" || host_lower == entry || host_lower.ends_with(&format!(".{}", entry)) {
+            return None;
+        }
+    }
+    for key in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+        if let Ok(v) = std::env::var(key) {
+            let v = v.trim();
+            if !v.is_empty() {
+                return Some(normalize_proxy_url(v));
+            }
+        }
+    }
+    const INET: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    // HKEY_CURRENT_USER = 0x80000001
+    if crate::winfsp_diag::reg_get_dword(0x8000_0001, INET, "ProxyEnable") == Some(1) {
+        if let Some(server) = crate::winfsp_diag::reg_get_string(0x8000_0001, INET, "ProxyServer")
+        {
+            return parse_registry_proxy(&server);
+        }
+    }
+    None
+}
+
+/// 构造 HTTP 客户端。`stream` 时只保留连接超时（大文件上传不能有整体超时），
+/// 否则整体 10 秒封顶，避免资源管理器被慢请求拖住。
+fn build_agent(
     cert_path: &str,
     allow_bad_cert: bool,
     bypass_proxy: bool,
     stream: bool,
-) -> Result<Client, String> {
-    let mut builder = Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        // 比空闲 keepalive 更短的连接复用时间，避免复用一个已被 NAT 掐断的连接
-        .pool_idle_timeout(Duration::from_secs(25))
-        .tcp_keepalive(Duration::from_secs(20));
+    host: &str,
+) -> Result<Agent, String> {
+    let mut builder = AgentBuilder::new().timeout_connect(Duration::from_secs(5));
     if stream {
-        // 大文件流式上传：不能用总超时。reqwest 的 timeout 是「从发出请求到读完响应头」
-        // 的总时长，100MB 按 10MB/s 就要 10 秒，600MB 必然超时——会传到一半被掐断。
-        // 这里只保留 connect_timeout 兜底，传输途中靠 TCP keepalive 检测死连接。
         builder = builder.timeout(Duration::from_secs(24 * 3600));
     } else {
-        // 元数据 / 小请求：单次请求 10 秒封顶，避免资源管理器被拖住。
         builder = builder.timeout(Duration::from_secs(10));
     }
-    // 局域网直连：显式忽略 NO_PROXY 之外的系统代理设置
-    if bypass_proxy {
-        builder = builder.no_proxy();
+    if !bypass_proxy {
+        if let Some(proxy) = resolve_system_proxy(host) {
+            let proxy = Proxy::new(&proxy).map_err(|e| format!("代理地址无效: {}", e))?;
+            builder = builder.proxy(proxy);
+        }
     }
-    // 每个挂载单独开关：只对自签名/不受信任的证书放行，默认仍然全量校验
-    if allow_bad_cert {
-        builder = builder.danger_accept_invalid_certs(true);
+    if allow_bad_cert || !cert_path.trim().is_empty() {
+        let tls = WdmTls::new(cert_path, allow_bad_cert)?;
+        builder = builder.tls_connector(std::sync::Arc::new(tls));
     }
-    if !cert_path.trim().is_empty() {
-        let pem = std::fs::read(cert_path).map_err(|e| format!("读取证书失败: {}", e))?;
-        let identity =
-            Identity::from_pem(&pem).map_err(|e| format!("证书解析失败（需含私钥的 PEM）: {}", e))?;
-        builder = builder.identity(identity);
+    Ok(builder.build())
+}
+
+/// 统一响应包装：屏蔽 reqwest 与 ureq 的 API 差异。
+/// ureq 对非 2xx 返回 Err(Status)，在 execute_with 里已经还原成响应实体，
+/// 这里只负责把「状态码判定」留在响应对象上（与 reqwest 语义一致）。
+struct DavResponse {
+    status: u16,
+    resp: ureq::Response,
+}
+
+impl DavResponse {
+    fn status(&self) -> u16 {
+        self.status
     }
-    builder.build().map_err(|e| format!("创建 HTTP 客户端失败: {}", e))
+
+    /// reqwest 的 is_success() 语义：200..300（207 Multi-Status 属于成功）
+    fn is_success(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    fn text(self) -> Result<String, String> {
+        self.resp.into_string().map_err(|e| e.to_string())
+    }
+
+    fn bytes(self) -> Result<Vec<u8>, String> {
+        let mut buf = Vec::new();
+        self.resp
+            .into_reader()
+            .read_to_end(&mut buf)
+            .map_err(|e| e.to_string())?;
+        Ok(buf)
+    }
 }
 
 fn local_name(name: &[u8]) -> String {
@@ -535,8 +879,9 @@ impl DavClient {
         };
         // 局域网 / 本机地址直连，别让系统代理插一脚
         let lan = base.host_str().is_some_and(is_lan_host);
-        let client = build_client(cert, opts.allow_bad_cert, lan, false)?;
-        let stream_client = build_client(cert, opts.allow_bad_cert, lan, true)?;
+        let host = base.host_str().unwrap_or("");
+        let agent = build_agent(cert, opts.allow_bad_cert, lan, false, host)?;
+        let stream_agent = build_agent(cert, opts.allow_bad_cert, lan, true, host)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 base,
@@ -548,8 +893,8 @@ impl DavClient {
                 cert_password: opts.cert_password.clone(),
                 allow_bad_cert: opts.allow_bad_cert,
                 lan,
-                client: Mutex::new(client),
-                stream_client,
+                agent: Mutex::new(agent),
+                stream_agent,
                 challenge: Mutex::new(None),
                 nc: AtomicU64::new(0),
             }),
@@ -633,65 +978,68 @@ impl DavClient {
     /// 任何一次传输层失败都会换一个全新的连接池再试，网络恢复后自动续上。
     fn execute(
         &self,
-        method: Method,
+        method: &str,
         path: &str,
         headers: Vec<(&'static str, String)>,
         body: Option<Vec<u8>>,
-    ) -> Result<Response, String> {
+    ) -> Result<DavResponse, String> {
         self.execute_with(method, path, headers, body, None)
     }
 
     /// 带流式 body 的请求。body 用工厂生成：网络重试时要重新打开文件并 seek 回断点，
-    /// 否则第二次尝试会发一个空 body。
+    /// 否则第二次尝试会发一个空 body。返回值带上 body 长度，用于显式 Content-Length。
     fn execute_streaming(
         &self,
-        method: Method,
+        method: &str,
         path: &str,
         headers: Vec<(&'static str, String)>,
-        body_factory: impl Fn() -> Body,
-    ) -> Result<Response, String> {
-        self.execute_with(method, path, headers, None, Some(&body_factory as &dyn Fn() -> Body))
+        body_factory: impl Fn() -> (Box<dyn Read + Send>, u64),
+    ) -> Result<DavResponse, String> {
+        self.execute_with(method, path, headers, None, Some(&body_factory))
     }
 
     /// 统一的认证 / 重试出口。小请求走 buffered body，大文件流式上传走工厂。
     fn execute_with(
         &self,
-        method: Method,
+        method: &str,
         path: &str,
         headers: Vec<(&'static str, String)>,
         body: Option<Vec<u8>>,
-        stream_factory: Option<&dyn Fn() -> Body>,
-    ) -> Result<Response, String> {
+        stream_factory: Option<&dyn Fn() -> (Box<dyn Read + Send>, u64)>,
+    ) -> Result<DavResponse, String> {
         let url = self.url_for(path);
         let mut last_err = String::from("请求失败");
         let mut auth_retry: u32 = 0;
 
         for attempt in 0..MAX_ATTEMPTS {
-            // 流式上传走无整体超时的 client，否则大文件传到 10 秒就被掐断
-            let client = if stream_factory.is_some() {
-                self.inner.stream_client.clone()
+            // 流式上传走无整体超时的 agent，否则大文件传到 10 秒就被掐断
+            let agent = if stream_factory.is_some() {
+                self.inner.stream_agent.clone()
             } else {
-                match self.inner.client.lock() {
+                match self.inner.agent.lock() {
                     Ok(c) => c.clone(),
                     Err(_) => return Err("连接池不可用".to_string()),
                 }
             };
-            let mut req = client.request(method.clone(), &url);
+            let mut req = agent.request(method, &url);
             for (k, v) in &headers {
-                req = req.header(*k, v.clone());
+                req = req.set(k, v);
             }
 
             match self.inner.mode {
                 AuthMode::Basic => {
                     if !self.inner.user.is_empty() {
-                        req = req.basic_auth(&self.inner.user, Some(&self.inner.password));
+                        req = req.set(
+                            "Authorization",
+                            &basic_auth_value(&self.inner.user, &self.inner.password),
+                        );
                     }
                 }
                 AuthMode::Bearer => {
                     if !self.inner.token.is_empty() {
-                        req = req.header(
+                        req = req.set(
                             "Authorization",
-                            format!("Bearer {}", self.inner.token.trim()),
+                            &format!("Bearer {}", self.inner.token.trim()),
                         );
                     }
                 }
@@ -699,8 +1047,8 @@ impl DavClient {
                     let cached = self.inner.challenge.lock().ok().and_then(|c| c.clone());
                     if let Some(ch) = cached {
                         let uri = self.digest_uri(&Url::parse(&url).map_err(|e| e.to_string())?);
-                        if let Some(h) = self.digest_header(method.as_str(), &uri, &ch) {
-                            req = req.header("Authorization", h);
+                        if let Some(h) = self.digest_header(method, &uri, &ch) {
+                            req = req.set("Authorization", &h);
                         }
                     }
                 }
@@ -709,24 +1057,27 @@ impl DavClient {
                 }
             }
 
-            if let Some(data) = &body {
-                req = req.body(data.clone());
+            // ureq 对非 2xx 返回 Err(Error::Status(..))，里面带着完整响应；
+            // 这里把它还原成 Ok(响应)，状态码判定交给各方法，与 reqwest 语义对齐。
+            let sent = if let Some(data) = &body {
+                req.send_bytes(data)
             } else if let Some(factory) = stream_factory {
-                req = req.body(factory());
-            }
+                let (reader, len) = factory();
+                // 国内网盘网关不少不接受 chunked PUT，显式 Content-Length 走定长
+                let req = req.set("Content-Length", &len.to_string());
+                req.send(reader)
+            } else {
+                req.call()
+            };
 
-            match req.send() {
-                Ok(resp) => {
-                    if resp.status() == StatusCode::UNAUTHORIZED
-                        && self.inner.mode == AuthMode::Digest
-                        && auth_retry < 1
-                    {
-                        let challenge = resp
-                            .headers()
-                            .get_all("www-authenticate")
-                            .iter()
-                            .filter_map(|v| v.to_str().ok())
-                            .find_map(parse_digest_challenge);
+            match sent {
+                Ok(r) => {
+                    if r.status() == 401 && self.inner.mode == AuthMode::Digest && auth_retry < 1 {
+                        let challenge = r
+                            .all("www-authenticate")
+                            .into_iter()
+                            .map(String::from)
+                            .find_map(|v| parse_digest_challenge(&v));
                         if let Some(ch) = challenge {
                             if let Ok(mut slot) = self.inner.challenge.lock() {
                                 *slot = Some(ch);
@@ -735,7 +1086,30 @@ impl DavClient {
                             continue;
                         }
                     }
-                    return Ok(resp);
+                    return Ok(DavResponse {
+                        status: r.status(),
+                        resp: r,
+                    });
+                }
+                Err(ureq::Error::Status(code, r)) => {
+                    if code == 401 && self.inner.mode == AuthMode::Digest && auth_retry < 1 {
+                        let challenge = r
+                            .all("www-authenticate")
+                            .into_iter()
+                            .map(String::from)
+                            .find_map(|v| parse_digest_challenge(&v));
+                        if let Some(ch) = challenge {
+                            if let Ok(mut slot) = self.inner.challenge.lock() {
+                                *slot = Some(ch);
+                            }
+                            auth_retry += 1;
+                            continue;
+                        }
+                    }
+                    return Ok(DavResponse {
+                        status: code,
+                        resp: r,
+                    });
                 }
                 Err(e) => {
                     last_err = format!("网络错误: {}", e);
@@ -745,8 +1119,14 @@ impl DavClient {
                     } else {
                         ""
                     };
-                    if let Ok(fresh) = build_client(cert, self.inner.allow_bad_cert, self.inner.lan, false) {
-                        if let Ok(mut slot) = self.inner.client.lock() {
+                    if let Ok(fresh) = build_agent(
+                        cert,
+                        self.inner.allow_bad_cert,
+                        self.inner.lan,
+                        false,
+                        self.inner.base.host_str().unwrap_or(""),
+                    ) {
+                        if let Ok(mut slot) = self.inner.agent.lock() {
                             *slot = fresh;
                         }
                     }
@@ -777,7 +1157,7 @@ impl DavClient {
 <propfind xmlns=\"DAV:\"><prop><resourcetype/><getcontentlength/><getlastmodified/></prop></propfind>";
         let resp = self
             .execute(
-                Method::from_bytes(b"PROPFIND").unwrap(),
+                "PROPFIND",
                 path,
                 vec![
                     ("Depth", depth.to_string()),
@@ -786,11 +1166,10 @@ impl DavClient {
                 Some(BODY.as_bytes().to_vec()),
             )
             .map_err(|e| format!("PROPFIND 请求失败: {}", e))?;
-        let status = resp.status();
-        if !status.is_success() && status.as_u16() != 207 {
-            return Err(format!("PROPFIND 返回 {}", status));
+        if !resp.is_success() && resp.status() != 207 {
+            return Err(format!("PROPFIND 返回 {}", resp.status()));
         }
-        let text = resp.text().map_err(|e| e.to_string())?;
+        let text = resp.text()?;
         self.parse_multistatus(&text)
     }
 
@@ -889,12 +1268,12 @@ impl DavClient {
 
     pub fn get(&self, path: &str) -> Result<Vec<u8>, String> {
         let resp = self
-            .execute(Method::GET, path, Vec::new(), None)
+            .execute("GET", path, Vec::new(), None)
             .map_err(|e| format!("GET 请求失败: {}", e))?;
-        if !resp.status().is_success() {
+        if !resp.is_success() {
             return Err(format!("GET 返回 {}", resp.status()));
         }
-        Ok(resp.bytes().map_err(|e| e.to_string())?.to_vec())
+        resp.bytes()
     }
 
     /// 按字节区间读取（HTTP Range），用于大文件流式播放，避免整文件下载。
@@ -902,7 +1281,7 @@ impl DavClient {
     pub fn get_range(&self, path: &str, start: u64, end: u64) -> Result<Vec<u8>, String> {
         let resp = self
             .execute(
-                Method::GET,
+                "GET",
                 path,
                 vec![("Range", format!("bytes={}-{}", start, end))],
                 None,
@@ -911,8 +1290,8 @@ impl DavClient {
 
         let status = resp.status();
         // 206 = 部分内容，正常情况；200 表示服务端忽略了 Range，返回了整个文件
-        if status.as_u16() == 200 {
-            let body = resp.bytes().map_err(|e| e.to_string())?;
+        if status == 200 {
+            let body = resp.bytes()?;
             let from = start as usize;
             if from >= body.len() {
                 return Ok(Vec::new());
@@ -920,17 +1299,17 @@ impl DavClient {
             let to = std::cmp::min(body.len(), end as usize + 1);
             return Ok(body[from..to].to_vec());
         }
-        if !status.is_success() {
+        if !resp.is_success() {
             return Err(format!("Range 返回 {}", status));
         }
-        Ok(resp.bytes().map_err(|e| e.to_string())?.to_vec())
+        resp.bytes()
     }
 
     pub fn put(&self, path: &str, data: &[u8]) -> Result<(), String> {
         let resp = self
-            .execute(Method::PUT, path, Vec::new(), Some(data.to_vec()))
+            .execute("PUT", path, Vec::new(), Some(data.to_vec()))
             .map_err(|e| format!("PUT 请求失败: {}", e))?;
-        if !resp.status().is_success() {
+        if !resp.is_success() {
             return Err(format!("PUT 返回 {}", resp.status()));
         }
         Ok(())
@@ -981,15 +1360,15 @@ impl DavClient {
                 sent: 0,
                 cb: sent_callback.clone(),
             };
-            // sized 会设 Content-Length，走定长上传而不是 chunked —— 国内网盘网关
-            // 有不少不接受 chunked PUT。
-            Body::sized(reader, len)
+            // execute_with 会把 len 设成显式 Content-Length，走定长上传而不是
+            // chunked —— 国内网盘网关有不少不接受 chunked PUT。
+            (Box::new(reader) as Box<dyn Read + Send>, len)
         };
 
         let resp = self
-            .execute_streaming(Method::PUT, path, headers, factory)
+            .execute_streaming("PUT", path, headers, factory)
             .map_err(|e| format!("流式 PUT 请求失败: {}", e))?;
-        if !resp.status().is_success() {
+        if !resp.is_success() {
             return Err(format!("PUT 返回 {}", resp.status()));
         }
         Ok(())
@@ -1043,9 +1422,9 @@ impl DavClient {
 
     pub fn mkcol(&self, path: &str) -> Result<(), String> {
         let resp = self
-            .execute(Method::from_bytes(b"MKCOL").unwrap(), path, Vec::new(), None)
+            .execute("MKCOL", path, Vec::new(), None)
             .map_err(|e| format!("MKCOL 请求失败: {}", e))?;
-        if !resp.status().is_success() {
+        if !resp.is_success() {
             return Err(format!("MKCOL 返回 {}", resp.status()));
         }
         Ok(())
@@ -1053,12 +1432,12 @@ impl DavClient {
 
     pub fn delete(&self, path: &str) -> Result<(), String> {
         let resp = self
-            .execute(Method::DELETE, path, Vec::new(), None)
+            .execute("DELETE", path, Vec::new(), None)
             .map_err(|e| format!("DELETE 请求失败: {}", e))?;
         let status = resp.status();
         // 404 说明服务端本来就没有了：对调用方来说和删成功一样，
         // 别把「重复删除」报成失败，否则托盘一直提示删不掉。
-        if status.is_success() || status == StatusCode::NOT_FOUND {
+        if status >= 200 && status < 300 || status == 404 {
             return Ok(());
         }
         Err(format!("DELETE 返回 {}", status))
@@ -1076,7 +1455,7 @@ impl DavClient {
             .to_string();
         let resp = self
             .execute(
-                Method::from_bytes(b"MOVE").unwrap(),
+                "MOVE",
                 from,
                 vec![
                     ("Destination", destination),
@@ -1086,7 +1465,7 @@ impl DavClient {
             )
             .map_err(|e| format!("MOVE 请求失败: {}", e))?;
         let status = resp.status();
-        if !status.is_success() {
+        if !(200..300).contains(&status) {
             return Err(format!("MOVE 返回 {}", status));
         }
         Ok(())
@@ -1109,7 +1488,7 @@ impl DavClient {
             .to_string();
         let resp = self
             .execute(
-                Method::from_bytes(b"COPY").unwrap(),
+                "COPY",
                 from,
                 vec![
                     ("Destination", destination),
@@ -1119,7 +1498,7 @@ impl DavClient {
             )
             .map_err(|e| format!("COPY 请求失败: {}", e))?;
         let status = resp.status();
-        if !status.is_success() {
+        if !(200..300).contains(&status) {
             return Err(format!("COPY 返回 {}", status));
         }
         Ok(())

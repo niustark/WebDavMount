@@ -50,19 +50,16 @@ pub fn check(manifest_url: &str, page_url: &str) -> Result<Option<UpdateInfo>, S
     }
     // 不挂任何代理：清单地址本身就是国内能直连的镜像，
     // 用户没开代理软件也该查得到新版本
-    let client = reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
+    // ureq 不会自动挂系统代理，正好符合「直连清单」的本意
+    let text = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
         .timeout(Duration::from_secs(12))
         .build()
-        .map_err(|e| format!("创建请求失败: {}", e))?;
-    let text = client
         .get(manifest_url)
-        .header("Cache-Control", "no-cache")
-        .send()
+        .set("Cache-Control", "no-cache")
+        .call()
         .map_err(|e| format!("检查更新失败: {}", e))?
-        .error_for_status()
-        .map_err(|e| format!("检查更新失败: {}", e))?
-        .text()
+        .into_string()
         .map_err(|e| format!("读取清单失败: {}", e))?;
     let value: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
         .map_err(|e| format!("清单不是合法 JSON: {}", e))?;
