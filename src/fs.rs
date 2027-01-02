@@ -1941,6 +1941,9 @@ pub fn start_instance(cfg: &MountInstance) -> Result<Mounted, String> {
             "创建文件系统失败，环境：{}",
             crate::winfsp_env_summary()
         ));
+        if crate::is_name_collision(e.code().0) {
+            crate::advise_mixed_install_once();
+        }
         format!(
             "创建文件系统失败: {}",
             crate::explain_winfsp_status(e.code().0)

@@ -16,7 +16,8 @@ mod util;
 mod winfsp_diag;
 #[cfg(windows)]
 use winfsp_diag::{
-    ensure_winfsp_ready, explain_winfsp_status, preload_system_winfsp, winfsp_env_summary,
+    advise_mixed_install_once, ensure_winfsp_ready, explain_winfsp_status, is_name_collision,
+    preload_system_winfsp, winfsp_env_summary,
 };
 
 use config::{

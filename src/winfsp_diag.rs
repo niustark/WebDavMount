@@ -155,19 +155,11 @@ pub(crate) fn file_version(path: &Path) -> Option<(u16, u16)> {
     }
 }
 
-/// 已装 WinFsp 的版本：注册表登记的安装目录优先，其次默认安装路径。
+/// 已装 WinFsp 的版本：注册表登记的安装目录优先，其次默认安装路径；
+/// 同时看 SxS 实例里的 dll（2.x 默认只装成 SxS，根目录没有普通副本）。
 #[cfg(windows)]
 pub(crate) fn winfsp_installed_version() -> Option<(u16, u16)> {
-    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
-    for key in ["SOFTWARE\\WOW6432Node\\WinFsp", "SOFTWARE\\WinFsp"] {
-        if let Some(d) = reg_string(key, "InstallDir") {
-            dirs.push(std::path::PathBuf::from(d));
-        }
-    }
-    for base in [r"C:\Program Files (x86)\WinFsp", r"C:\Program Files\WinFsp"] {
-        dirs.push(std::path::PathBuf::from(base));
-    }
-    for dir in dirs {
+    for dir in winfsp_base_dirs() {
         for dll in [
             dir.join("winfsp-x64.dll"),
             dir.join("bin").join("winfsp-x64.dll"),
@@ -176,6 +168,11 @@ pub(crate) fn winfsp_installed_version() -> Option<(u16, u16)> {
                 if let Some(v) = file_version(&dll) {
                     return Some(v);
                 }
+            }
+        }
+        for (_, dll) in winfsp_sxs_instances(&dir) {
+            if let Some(v) = file_version(&dll) {
+                return Some(v);
             }
         }
     }
@@ -218,6 +215,12 @@ pub(crate) fn ensure_winfsp_ready() {
 
     let found = winfsp_installed_version();
     if winfsp_version_ok(found) {
+        if winfsp_install_mode() == "混合" {
+            tray::log("WinFsp：机器上同时有老式与 SxS 驱动，尝试自动清理老式驱动");
+            if !cleanup_legacy_winfsp() {
+                tray::log("WinFsp：老式驱动未能自动清理，挂载可能失败");
+            }
+        }
         return;
     }
     let reason = match found {
@@ -289,6 +292,204 @@ fn wide_str(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
+/// 状态码是不是「对象名已存在」（`0xC0000035`，也常以 `0xD0000035` 露出）。
+#[cfg(windows)]
+pub(crate) fn is_name_collision(code: i32) -> bool {
+    let raw = code as u32;
+    let nt = if raw & 0x1000_0000 != 0 {
+        raw & !0x1000_0000
+    } else {
+        raw
+    };
+    nt == 0xC000_0035
+}
+
+/// 创建失败且是「对象名已存在」时，如果机器上老式驱动与 SxS 驱动并存，
+/// 就自动把老式服务清掉并提示用户再点一次挂载（WinFsp 的服务不存在时会自行
+/// 回退去启动 SxS 服务，所以不用重启程序，更不用重启电脑）。
+#[cfg(windows)]
+pub(crate) fn advise_mixed_install_once() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SHOWN: AtomicBool = AtomicBool::new(false);
+    if winfsp_install_mode() != "混合" || SHOWN.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    const MB_OK: u32 = 0x0000_0000;
+    const MB_ICONWARNING: u32 = 0x0000_0030;
+    const MB_ICONINFORMATION: u32 = 0x0000_0040;
+    const MB_TOPMOST: u32 = 0x0004_0000;
+    tray::log("挂载失败：检测到老式与 SxS 驱动并存，尝试清理老式驱动");
+    if cleanup_legacy_winfsp() {
+        message_box(
+            "这台电脑上装了两份 WinFsp 驱动，其中老式的那份已经自动清理掉。\n\n\
+             请再点一次「挂载」即可，不用重启。",
+            "已自动清理 WinFsp 老驱动",
+            MB_OK | MB_ICONINFORMATION | MB_TOPMOST,
+        );
+    } else {
+        message_box(
+            "这台电脑上装了两份 WinFsp 驱动（老式的和 2.2 的），它们抢同一个设备名，所以挂载失败。\n\n\
+             自动清理老式驱动没成功，通常是刚才的管理员确认被取消了。\n\
+             请右键本程序 →「以管理员身份运行」再试一次；还不行就到「设置 → 应用」\
+             把 WinFsp 全部卸载，再双击本文件夹里的 WinFsp-x64.msi 只装一份。",
+            "WinFsp 装重了",
+            MB_OK | MB_ICONWARNING | MB_TOPMOST,
+        );
+    }
+}
+
+/// 老式 `WinFsp` 服务是否活着（运行中或正在启动/停止）。
+/// 查不到或连不上服务管理器时返回 `None`。
+#[cfg(windows)]
+fn plain_service_active() -> Option<bool> {
+    #[link(name = "advapi32")]
+    extern "system" {
+        #[link_name = "OpenSCManagerW"]
+        fn open_scm(machine: *const u16, db: *const u16, access: u32) -> isize;
+        #[link_name = "OpenServiceW"]
+        fn open_service(scm: isize, name: *const u16, access: u32) -> isize;
+        #[link_name = "QueryServiceStatus"]
+        fn query_status(svc: isize, status: *mut [u32; 7]) -> i32;
+        #[link_name = "CloseServiceHandle"]
+        fn close_handle(h: isize) -> i32;
+    }
+    const SC_MANAGER_CONNECT: u32 = 0x0001;
+    const SERVICE_QUERY_STATUS: u32 = 0x0004;
+    const SERVICE_STOPPED: u32 = 1;
+    unsafe {
+        let scm = open_scm(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm == 0 {
+            return None;
+        }
+        let name = wide_str("WinFsp");
+        let svc = open_service(scm, name.as_ptr(), SERVICE_QUERY_STATUS);
+        // SERVICE_STATUS：dwServiceType, dwCurrentState, dwControlsAccepted, dwWin32ExitCode,
+        //                  dwServiceSpecificExitCode, dwCheckPoint, dwWaitHint
+        let mut status = [0u32; 7];
+        let ok = svc != 0 && query_status(svc, &mut status) != 0;
+        if svc != 0 {
+            close_handle(svc);
+        }
+        close_handle(scm);
+        if ok {
+            Some(status[1] != SERVICE_STOPPED)
+        } else {
+            None
+        }
+    }
+}
+
+/// 以当前权限直接调用 SCM 删除老式 `WinFsp` 服务。返回值：0 成功，
+/// 1072 = 已标记待删除（等句柄释放即可），其余为 Win32 错误码。
+#[cfg(windows)]
+fn delete_plain_service_direct() -> u32 {
+    #[link(name = "advapi32")]
+    extern "system" {
+        #[link_name = "OpenSCManagerW"]
+        fn open_scm(machine: *const u16, db: *const u16, access: u32) -> isize;
+        #[link_name = "OpenServiceW"]
+        fn open_service(scm: isize, name: *const u16, access: u32) -> isize;
+        #[link_name = "DeleteService"]
+        fn delete_service(svc: isize) -> i32;
+        #[link_name = "CloseServiceHandle"]
+        fn close_handle(h: isize) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        #[link_name = "GetLastError"]
+        fn get_last_error() -> u32;
+    }
+    const SC_MANAGER_CONNECT: u32 = 0x0001;
+    const DELETE: u32 = 0x0001_0000;
+    unsafe {
+        let scm = open_scm(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm == 0 {
+            return get_last_error();
+        }
+        let name = wide_str("WinFsp");
+        let svc = open_service(scm, name.as_ptr(), DELETE);
+        let err = if svc == 0 {
+            get_last_error()
+        } else if delete_service(svc) != 0 {
+            0
+        } else {
+            get_last_error()
+        };
+        if svc != 0 {
+            close_handle(svc);
+        }
+        close_handle(scm);
+        err
+    }
+}
+
+/// 权限不够时弹一次 UAC，让 `sc.exe delete WinFsp` 以管理员身份执行。
+#[cfg(windows)]
+fn elevate_sc_delete() {
+    #[link(name = "shell32")]
+    extern "system" {
+        #[link_name = "ShellExecuteW"]
+        fn shell_execute(
+            hwnd: isize,
+            verb: *const u16,
+            file: *const u16,
+            params: *const u16,
+            dir: *const u16,
+            show: i32,
+        ) -> isize;
+    }
+    let verb = wide_str("runas");
+    let file = wide_str("sc.exe");
+    let params = wide_str("delete WinFsp");
+    unsafe {
+        // 返回 > 32 才发起成功；UAC 被取消或失败时下面的轮询会自然超时
+        let _ = shell_execute(
+            0,
+            verb.as_ptr(),
+            file.as_ptr(),
+            params.as_ptr(),
+            std::ptr::null(),
+            0,
+        );
+    }
+}
+
+/// 清理「混合安装」里的老式 `WinFsp` 服务（只删停止状态的，正在用的不碰）。
+/// 删除成功后 WinFsp 会自动回退到 SxS 驱动，无需重启。返回是否已不再并存。
+#[cfg(windows)]
+pub(crate) fn cleanup_legacy_winfsp() -> bool {
+    if winfsp_install_mode() != "混合" {
+        return false;
+    }
+    if plain_service_active() == Some(true) {
+        tray::log("WinFsp：老式驱动正在运行，暂不清理");
+        return false;
+    }
+    let err = delete_plain_service_direct();
+    // 1060 = 服务不存在（已没了），1072 = 已标记待删除，都无需再提权
+    if err != 0 && err != 1072 && err != 1060 {
+        tray::log(&format!(
+            "WinFsp：直接清理老式驱动失败（错误码 {err}），改弹管理员确认"
+        ));
+        elevate_sc_delete();
+    }
+    // 删除是异步生效的（等驱动对象句柄释放），轮询注册表直到服务项消失
+    let mut gone = false;
+    for _ in 0..50 {
+        if !winfsp_service_names().iter().any(|s| s == "WinFsp") {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    if gone {
+        tray::log("WinFsp：已清理老式驱动，改用 2.2 SxS 驱动");
+    } else {
+        tray::log("WinFsp：老式驱动仍存在，清理未完成");
+    }
+    gone
+}
+
 /// 把 Windows 状态码翻成人话。
 ///
 /// windows-rs 会把自己的 NTSTATUS 与上 0x10000000 再当 HRESULT 用
@@ -303,7 +504,9 @@ pub(crate) fn explain_winfsp_status(code: i32) -> String {
         raw
     };
     let reason = match nt {
-        0xC000_0035 => "WinFsp 里已有同名的盘：先重启电脑，还不行就卸载全部 WinFsp 后只装 2.2",
+        0xC000_0035 => {
+            "WinFsp 设备名被占用：多为老式与 2.2 两份 WinFsp 并存，重启本程序会自动清理老式驱动；否则重启电脑再试"
+        }
         0xC000_000F => "WinFsp 驱动没在运行：重装 WinFsp 2.2 后重启",
         0xC000_0034 => "找不到 WinFsp 设备：驱动没装好或没启动",
         0xC000_0022 => "权限不够：用管理员身份运行",
@@ -354,6 +557,7 @@ pub(crate) fn winfsp_env_summary() -> String {
             services.join(",")
         }
     ));
+    parts.push(format!("形态={}", winfsp_install_mode()));
     parts.join(" | ")
 }
 
@@ -448,40 +652,93 @@ pub(crate) fn loaded_winfsp_dll() -> String {
     String::from_utf16_lossy(&buf[..len as usize])
 }
 
-/// 从注册表读取 WinFsp 安装目录，优先加载系统安装的 DLL。
+/// WinFsp 的安装根目录候选：注册表登记优先，其次默认路径。
+#[cfg(windows)]
+fn winfsp_base_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    for key in ["SOFTWARE\\WOW6432Node\\WinFsp", "SOFTWARE\\WinFsp"] {
+        if let Some(d) = reg_string(key, "InstallDir") {
+            dirs.push(std::path::PathBuf::from(d.trim()));
+        }
+    }
+    for base in [r"C:\Program Files (x86)\WinFsp", r"C:\Program Files\WinFsp"] {
+        dirs.push(std::path::PathBuf::from(base));
+    }
+    dirs
+}
+
+/// 列出安装目录下所有 `SxS\sxs.<标识>` 实例，新的排前面。
+#[cfg(windows)]
+fn winfsp_sxs_instances(base: &Path) -> Vec<(String, std::path::PathBuf)> {
+    let mut found: Vec<(String, std::path::PathBuf)> = std::fs::read_dir(base.join("SxS"))
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter(|e| e.path().is_dir())
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    let dll = e.path().join("bin").join("winfsp-x64.dll");
+                    if name.starts_with("sxs.") && dll.is_file() {
+                        Some((name, dll))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found
+}
+
+/// 安装形态：`SxS`（2.x 默认）、`普通`（老式服务名 `WinFsp`）、`混合`（两种都在）。
+#[cfg(windows)]
+pub(crate) fn winfsp_install_mode() -> &'static str {
+    let services = winfsp_service_names();
+    let has_plain = services.iter().any(|s| s == "WinFsp");
+    let has_sxs = services.iter().any(|s| s.starts_with("WinFsp+"));
+    match (has_plain, has_sxs) {
+        (true, true) => "混合",
+        (false, true) => "SxS",
+        (true, false) => "普通",
+        (false, false) => "无驱动",
+    }
+}
+
+/// 确认进程里的 WinFsp DLL 已经就绪。
 ///
-/// 关键：WinFsp 的 DLL 会按**自己所在的最终路径**判断要不要带 SxS 后缀
-/// （路径里有 `\SxS\sxs.<标识>\` 就用 `\Device\WinFsp.Disk+<标识>`，否则用
-/// `\Device\WinFsp.Disk`）。系统里的驱动若是以普通服务方式加载的，设备名不带后缀，
-/// 此时加载解析到 SxS 目录的 `bin\winfsp-x64.dll` 会去打开不存在的设备，表现为
-/// FspFileSystemCreate 失败。所以优先从**不含 SxS 字样**的路径加载一份副本：
-/// 普通驱动能用；SxS 驱动会额外建 `\Device\WinFsp.Disk` 符号链接，同样能用。
+/// `winfsp-x64.dll` 是**静态导入**（GNU 目标没有 delay-load），加载器在 main
+/// 之前就按 exe 目录装好了一份：程序用的永远是 exe 目录里那份副本，它的路径不带
+/// `\SxS\`，因此设备名固定为 `\Device\WinFsp.Disk`。
+///
+/// 这里保留一次性探测：万一 exe 目录的副本缺失（例如被误删），
+/// 就退回系统安装目录里的普通副本，让后续调用不至于对着空模块地址崩掉。
 #[cfg(windows)]
 pub(crate) fn preload_system_winfsp() {
     #[link(name = "kernel32")]
     extern "system" {
         #[link_name = "LoadLibraryW"]
         fn load_library(name: *const u16) -> isize;
+        #[link_name = "GetModuleHandleW"]
+        fn get_module(name: *const u16) -> isize;
     }
 
-    // 读 WinFsp 安装目录（HKLM），复用文件里已有的 reg_string
-    let Some(dir) = reg_string("SOFTWARE\\WOW6432Node\\WinFsp", "InstallDir") else {
+    let probe = wide_str("winfsp-x64.dll");
+    if unsafe { get_module(probe.as_ptr()) } != 0 {
         return;
-    };
-    let base = std::path::PathBuf::from(&dir);
-    let candidates = [
-        base.join("winfsp-x64.dll"),                        // WinFsp 根目录下的普通副本
-        config::install_root().join("winfsp-x64.dll"),      // 我们安装目录里的普通副本
-        base.join("bin").join("winfsp-x64.dll"),            // 兜底：原来的路径（可能解析到 SxS 目录）
-    ];
+    }
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    for base in winfsp_base_dirs() {
+        candidates.push(base.join("winfsp-x64.dll"));
+        candidates.push(base.join("bin").join("winfsp-x64.dll"));
+    }
+    candidates.push(config::install_root().join("winfsp-x64.dll"));
     for path in candidates.iter().filter(|p| p.is_file()) {
-        let mut dll: Vec<u16> = path
+        let name: Vec<u16> = path
             .to_string_lossy()
             .encode_utf16()
             .chain(Some(0))
             .collect();
-        let module = unsafe { load_library(dll.as_mut_ptr()) };
-        if module != 0 {
+        if unsafe { load_library(name.as_ptr()) } != 0 {
             return;
         }
     }
